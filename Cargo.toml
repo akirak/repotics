@@ -1,0 +1,29 @@
+[package]
+name = "renderizr"
+version = "3.6.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Render Structurizr workspaces as native GPUI diagrams, documentation and decisions."
+license = "MIT"
+publish = false
+
+[lib]
+name = "renderizr"
+path = "src/lib.rs"
+
+[[bin]]
+name = "renderizr"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+ely-gpui-component = "=0.1.1"
+env_logger = "0.11"
+ferrum-flow = { path = "vendor/ferrum-flow" }
+flate2 = "1"
+gpui = { package = "gpui-pre", version = "=0.3.10", features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.10", features = ["font-kit", "wayland", "x11"] }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }

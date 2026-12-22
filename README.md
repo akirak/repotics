@@ -8,6 +8,19 @@ Render a [Structurizr](https://structurizr.com/) workspace (its diagrams, docume
 npx github:FormulaMonks/renderizr https://raw.githubusercontent.com/structurizr/structurizr/main/structurizr-export/src/test/resources/big-bank-plc.json
 ```
 
+## Native GPUI app
+
+The native desktop reimplementation is a Rust [GPUI](https://gpui.rs/) application using
+[Ely](https://elygpui.com/) components and [FerrumFlow](https://github.com/tu6ge/ferrum-flow)
+for the diagram canvas. It opens a Structurizr `workspace.json`, draws its views, renders its
+documentation and decisions, and lets edit mode move a stored layout and save it back to the file.
+
+```bash
+cargo run -- architecture/workspace.json
+cargo run -- architecture/workspace.json --page docs --theme dark
+cargo run -- architecture/workspace.json --view Container-001 --edit
+```
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
   <img alt="The Big Bank plc container view rendered by Renderizr: a list of views on the left, the diagram and its controls on the right." src="docs/screenshot-light.png">

@@ -1,0 +1,1685 @@
+//! The native GPUI application: window shell, diagram page, documentation and decisions.
+
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use ely_gpui_component::{
+    buttons::{Button, ButtonVariant, IconButton, SegmentedControl},
+    data_display::{Badge, Tone},
+    documents::{Diagram, MarkdownRenderer},
+    feedback::{EmptyState, ErrorView, Toast, ToastViewport, Toaster},
+    forms::{Choice, Select},
+    layout::ScrollArea,
+    lists::ListItem,
+    navigation::{Sections, TableOfContents},
+    primitives::{Divider, IconName, Image as ElyImage, Severity},
+    theme::{ActiveTheme, ControlSize, Mode, Radius, TextSize, Theme as ElyTheme},
+};
+use ferrum_flow::FlowCanvas;
+use gpui::{
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, FontWeight, IntoElement, ObjectFit,
+    ParentElement, Render, SharedString, Size, Styled, Subscription, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, div, point, prelude::*, px, size,
+};
+
+use crate::{
+    diagram::{self, AlignKind, DistributeKind},
+    model::{Decision, LoadedWorkspace, ResolvedView},
+};
+
+/// The three reader pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppPage {
+    Diagrams,
+    Documentation,
+    Decisions,
+}
+
+impl AppPage {
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Diagrams => "diagrams",
+            Self::Documentation => "docs",
+            Self::Decisions => "adrs",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Self> {
+        match slug.trim().to_ascii_lowercase().as_str() {
+            "diagrams" | "views" => Some(Self::Diagrams),
+            "docs" | "documentation" => Some(Self::Documentation),
+            "adrs" | "decisions" => Some(Self::Decisions),
+            _ => None,
+        }
+    }
+}
+
+/// Command line choices applied when the window first opens.
+#[derive(Debug, Clone, Default)]
+pub struct StartupOptions {
+    pub page: Option<AppPage>,
+    pub view: Option<String>,
+    pub edit: bool,
+    pub dark: bool,
+}
+
+/// The root view of the Renderizr desktop application.
+pub struct RenderizrApp {
+    workspace: Option<LoadedWorkspace>,
+    load_error: Option<String>,
+    page: AppPage,
+    dark: bool,
+    current_view: Option<String>,
+    resolved_view: Option<ResolvedView>,
+    canvas: Option<Entity<FlowCanvas>>,
+    canvas_subscription: Option<Subscription>,
+    edit_mode: bool,
+    dirty: Arc<AtomicBool>,
+    selected_section: Option<String>,
+    selected_decision: Option<String>,
+    decision_filter: Option<String>,
+    doc_scroll: gpui::ScrollHandle,
+    doc_sections: Entity<Sections>,
+    decision_scroll: gpui::ScrollHandle,
+    toaster: Entity<Toaster>,
+}
+
+impl RenderizrApp {
+    /// Opens the workspace into the application view.
+    pub fn new(
+        path: PathBuf,
+        options: StartupOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let toaster = cx.new(|_| Toaster::default());
+        let doc_scroll = gpui::ScrollHandle::new();
+        let doc_sections = cx.new(|_| Sections::new(doc_scroll.clone()));
+        let dark = options.dark || cx.theme().is_dark();
+        match LoadedWorkspace::load(&path) {
+            Ok(workspace) => {
+                let page = choose_initial_page(&workspace, options.page);
+                let view_key = options
+                    .view
+                    .clone()
+                    .filter(|key| workspace.view(key).is_some())
+                    .or_else(|| workspace.default_view.clone());
+                let selected_section = workspace.sections.first().map(|s| s.key.clone());
+                let selected_decision = workspace.decisions.first().map(|d| d.key.clone());
+                let mut app = Self {
+                    workspace: Some(workspace),
+                    load_error: None,
+                    page,
+                    dark,
+                    current_view: None,
+                    resolved_view: None,
+                    canvas: None,
+                    canvas_subscription: None,
+                    edit_mode: false,
+                    dirty: Arc::new(AtomicBool::new(false)),
+                    selected_section,
+                    selected_decision,
+                    decision_filter: None,
+                    doc_scroll,
+                    doc_sections,
+                    decision_scroll: gpui::ScrollHandle::new(),
+                    toaster,
+                };
+                app.edit_mode = options.edit;
+                if app.page == AppPage::Diagrams {
+                    app.load_view(view_key, false, None, window, cx);
+                }
+                app
+            }
+            Err(error) => Self {
+                workspace: None,
+                load_error: Some(format!("{error:#}")),
+                page: AppPage::Diagrams,
+                dark,
+                current_view: None,
+                resolved_view: None,
+                canvas: None,
+                canvas_subscription: None,
+                edit_mode: false,
+                dirty: Arc::new(AtomicBool::new(false)),
+                selected_section: None,
+                selected_decision: None,
+                decision_filter: None,
+                doc_scroll,
+                doc_sections,
+                decision_scroll: gpui::ScrollHandle::new(),
+                toaster,
+            },
+        }
+    }
+
+    fn load_view(
+        &mut self,
+        key: Option<String>,
+        preserve_positions: bool,
+        forced_edit: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let positions = if preserve_positions {
+            self.canvas
+                .as_ref()
+                .map(|canvas| diagram::graph_positions(canvas.read(cx)))
+        } else {
+            None
+        };
+        let Some(workspace) = self.workspace.as_ref() else {
+            return;
+        };
+        let key = key
+            .filter(|key| workspace.view(key).is_some())
+            .or_else(|| self.current_view.clone())
+            .or_else(|| workspace.default_view.clone());
+        let Some(key) = key else {
+            self.current_view = None;
+            self.resolved_view = None;
+            self.canvas = None;
+            self.canvas_subscription = None;
+            return;
+        };
+        let Some(mut resolved) = workspace.resolve_view(&key, self.dark) else {
+            self.current_view = Some(key);
+            self.resolved_view = None;
+            self.canvas = None;
+            self.canvas_subscription = None;
+            return;
+        };
+        if let Some(positions) = &positions {
+            for element in &mut resolved.elements {
+                if let Some((x, y)) = positions.get(&element.id) {
+                    element.x = *x;
+                    element.y = *y;
+                }
+            }
+        }
+        let edit = forced_edit.unwrap_or(self.edit_mode) && resolved.editable;
+        self.edit_mode = edit;
+        self.current_view = Some(key);
+        self.canvas_subscription = None;
+        self.dirty.store(false, Ordering::Relaxed);
+        if resolved.image.is_some() || resolved.elements.is_empty() {
+            self.canvas = None;
+            self.resolved_view = Some(resolved);
+            return;
+        }
+
+        let resolved_for_canvas = resolved.clone();
+        let dirty = self.dirty.clone();
+        let dark = self.dark;
+        let canvas = cx.new(|ctx| {
+            diagram::create_canvas(&resolved_for_canvas, edit, dark, dirty, window, ctx)
+        });
+        let subscription = cx.observe(&canvas, |_, _, cx| cx.notify());
+        self.canvas = Some(canvas);
+        self.canvas_subscription = Some(subscription);
+        self.resolved_view = Some(resolved);
+    }
+
+    fn select_page(&mut self, page: AppPage, window: &mut Window, cx: &mut Context<Self>) {
+        if page == self.page {
+            return;
+        }
+        if self.edit_mode && self.dirty.load(Ordering::Relaxed) {
+            self.notify(
+                "Save or discard layout changes before leaving the diagram.",
+                Severity::Warning,
+                cx,
+            );
+            return;
+        }
+        self.edit_mode = false;
+        self.dirty.store(false, Ordering::Relaxed);
+        self.page = page;
+        if page == AppPage::Diagrams && self.canvas.is_none() {
+            let key = self.current_view.clone();
+            self.load_view(key, false, None, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn select_view(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_view.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        if self.edit_mode && self.dirty.load(Ordering::Relaxed) {
+            self.notify(
+                "Save or discard layout changes before switching views.",
+                Severity::Warning,
+                cx,
+            );
+            return;
+        }
+        self.load_view(Some(key), false, None, window, cx);
+        cx.notify();
+    }
+
+    fn toggle_edit_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let editable = self
+            .resolved_view
+            .as_ref()
+            .is_some_and(|view| view.editable);
+        if !editable {
+            return;
+        }
+        if self.edit_mode {
+            if self.dirty.load(Ordering::Relaxed) {
+                self.notify(
+                    "Layout changes are unsaved. Save them or discard them first.",
+                    Severity::Warning,
+                    cx,
+                );
+                return;
+            }
+            self.load_view(self.current_view.clone(), false, Some(false), window, cx);
+        } else {
+            self.load_view(self.current_view.clone(), true, Some(true), window, cx);
+        }
+        cx.notify();
+    }
+
+    fn discard_edits(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_view(self.current_view.clone(), false, Some(false), window, cx);
+        cx.notify();
+    }
+
+    fn save_layout(&mut self, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.as_mut() else {
+            return;
+        };
+        let Some(key) = self.current_view.clone() else {
+            return;
+        };
+        let Some(canvas) = self.canvas.as_ref() else {
+            return;
+        };
+        let positions = diagram::graph_positions(canvas.read(cx));
+        match workspace.apply_layout(&key, &positions) {
+            Ok(()) => {
+                self.dirty.store(false, Ordering::Relaxed);
+                self.resolved_view = workspace.resolve_view(&key, self.dark);
+                self.notify("Layout saved to workspace.json", Severity::Success, cx);
+            }
+            Err(error) => self.notify(
+                format!("Could not save layout: {error:#}"),
+                Severity::Danger,
+                cx,
+            ),
+        }
+    }
+
+    fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let was_dirty = self.edit_mode && self.dirty.load(Ordering::Relaxed);
+        self.dark = !self.dark;
+        ElyTheme::set_mode_now(if self.dark { Mode::Dark } else { Mode::Light }, cx);
+        if self.page == AppPage::Diagrams && self.resolved_view.is_some() {
+            self.load_view(
+                self.current_view.clone(),
+                true,
+                Some(self.edit_mode),
+                window,
+                cx,
+            );
+            if was_dirty {
+                self.dirty.store(true, Ordering::Relaxed);
+            }
+        }
+        cx.notify();
+    }
+
+    fn select_section(&mut self, key: String, cx: &mut Context<Self>) {
+        self.selected_section = Some(key);
+        self.doc_scroll.set_offset(point(px(0.0), px(0.0)));
+        let scroll = self.doc_scroll.clone();
+        self.doc_sections = cx.new(|_| Sections::new(scroll));
+        cx.notify();
+    }
+
+    fn select_decision(&mut self, key: String, cx: &mut Context<Self>) {
+        self.selected_decision = Some(key);
+        self.decision_scroll.set_offset(point(px(0.0), px(0.0)));
+        cx.notify();
+    }
+
+    fn set_decision_filter(&mut self, value: String, cx: &mut Context<Self>) {
+        self.decision_filter = if value.is_empty() { None } else { Some(value) };
+        cx.notify();
+    }
+
+    fn open_markdown_link(&mut self, url: &str, cx: &mut Context<Self>) {
+        let url = url.trim();
+        if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
+            cx.open_url(url);
+            return;
+        }
+        if let Some(fragment) = url.strip_prefix('#') {
+            if fragment.is_empty() || fragment.starts_with('/') {
+                return;
+            }
+            if let Some(decision_key) = self
+                .find_decision(fragment)
+                .map(|decision| decision.key.clone())
+            {
+                self.decision_filter = None;
+                self.selected_decision = Some(decision_key);
+                self.page = AppPage::Decisions;
+                self.decision_scroll.set_offset(point(px(0.0), px(0.0)));
+                cx.notify();
+            }
+            return;
+        }
+        let target = url.split('#').next().unwrap_or(url);
+        if target.ends_with(".md") {
+            let wanted = target.rsplit('/').next().unwrap_or(target);
+            let section_key = self.workspace.as_ref().and_then(|workspace| {
+                workspace
+                    .sections
+                    .iter()
+                    .find(|section| {
+                        let name = section
+                            .filename
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or(&section.filename);
+                        section.filename == target || name == wanted
+                    })
+                    .map(|section| section.key.clone())
+            });
+            if let Some(key) = section_key {
+                self.selected_section = Some(key);
+                self.page = AppPage::Documentation;
+                self.doc_scroll.set_offset(point(px(0.0), px(0.0)));
+                let scroll = self.doc_scroll.clone();
+                self.doc_sections = cx.new(|_| Sections::new(scroll));
+                cx.notify();
+            }
+        }
+    }
+
+    fn find_decision(&self, number: &str) -> Option<&Decision> {
+        let workspace = self.workspace.as_ref()?;
+        if self.page == AppPage::Decisions
+            && let Some(current) = self.selected_decision.as_deref().and_then(|key| {
+                workspace
+                    .decisions
+                    .iter()
+                    .find(|decision| decision.key == key)
+            })
+            && let Some(found) = workspace.decision_in_scope(&current.scope_key, number)
+        {
+            return Some(found);
+        }
+        workspace.decision_by_number(number)
+    }
+
+    fn notify(&self, message: impl Into<String>, severity: Severity, cx: &mut Context<Self>) {
+        let toast = Toast::new(message.into())
+            .severity(severity)
+            .stay(Some(Duration::from_secs(4)));
+        self.toaster.update(cx, |toaster, cx| {
+            toaster.push(toast, cx);
+        });
+    }
+
+    fn align_selected(&mut self, kind: AlignKind, cx: &mut Context<Self>) {
+        if let Some(canvas) = &self.canvas {
+            canvas.update(cx, |canvas, cx| {
+                diagram::align_selection(canvas, cx, kind);
+            });
+            self.dirty.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn distribute_selected(&mut self, kind: DistributeKind, cx: &mut Context<Self>) {
+        if let Some(canvas) = &self.canvas {
+            canvas.update(cx, |canvas, cx| {
+                diagram::distribute_selection(canvas, cx, kind);
+            });
+            self.dirty.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn calculate_layout(&mut self, cx: &mut Context<Self>) {
+        let (Some(canvas), Some(view)) = (self.canvas.as_ref(), self.resolved_view.as_ref()) else {
+            return;
+        };
+        let view = view.clone();
+        canvas.update(cx, |canvas, cx| {
+            diagram::calculate_layout(canvas, cx, &view);
+        });
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        if let Some(canvas) = &self.canvas {
+            canvas.update(cx, diagram::undo);
+            self.dirty.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn redo(&mut self, cx: &mut Context<Self>) {
+        if let Some(canvas) = &self.canvas {
+            canvas.update(cx, diagram::redo);
+            self.dirty.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let (title, description, meta) = match &self.workspace {
+            Some(workspace) => (
+                workspace.workspace.name.clone(),
+                workspace.workspace.description.clone(),
+                format!(
+                    "Last modified: {}",
+                    date_only(&workspace.workspace.last_modified_date)
+                ),
+            ),
+            None => (
+                "Renderizr".to_string(),
+                "Native Structurizr workspace viewer".to_string(),
+                String::new(),
+            ),
+        };
+        let has_docs = self
+            .workspace
+            .as_ref()
+            .is_some_and(|workspace| !workspace.sections.is_empty());
+        let has_decisions = self
+            .workspace
+            .as_ref()
+            .is_some_and(|workspace| !workspace.decisions.is_empty());
+
+        let mut segments = SegmentedControl::new("page-nav", self.page.slug())
+            .segment("diagrams", "Diagrams", None);
+        if has_docs {
+            segments = segments.segment("docs", "Documentation", None);
+        }
+        if has_decisions {
+            segments = segments.segment("adrs", "Decisions", None);
+        }
+        let segments = segments.size(ControlSize::Sm).on_change(cx.listener(
+            |this, value: &SharedString, window, cx| {
+                if let Some(page) = AppPage::from_slug(value) {
+                    this.select_page(page, window, cx);
+                }
+            },
+        ));
+
+        let theme_icon = if self.dark {
+            IconName::Moon
+        } else {
+            IconName::Sun
+        };
+        let theme_tip = if self.dark {
+            "Page theme: dark. Switch to light"
+        } else {
+            "Page theme: light. Switch to dark"
+        };
+
+        let left = div().flex().items_center().gap_4().min_w_0().child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_0p5()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(theme.text_size(TextSize::Lg))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.fg)
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(title),
+                )
+                .when(!description.trim().is_empty() || !meta.is_empty(), |left| {
+                    left.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(theme.text_size(TextSize::Sm))
+                                    .text_color(colors.fg_muted)
+                                    .whitespace_nowrap()
+                                    .overflow_hidden()
+                                    .text_ellipsis()
+                                    .child(description),
+                            )
+                            .when(!meta.is_empty(), |left| {
+                                left.child(
+                                    div()
+                                        .flex_none()
+                                        .text_size(theme.text_size(TextSize::Xs))
+                                        .text_color(colors.fg_subtle)
+                                        .child(meta),
+                                )
+                            }),
+                    )
+                }),
+        );
+
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .h(px(64.0))
+            .px(px(18.0))
+            .border_b_1()
+            .border_color(colors.border)
+            .bg(colors.bg)
+            .child(left)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .flex_none()
+                    .child(segments)
+                    .child(
+                        IconButton::new("theme-toggle", theme_icon)
+                            .variant(ButtonVariant::Ghost)
+                            .size(ControlSize::Sm)
+                            .tooltip(theme_tip)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_theme(window, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn diagrams_page(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(workspace) = &self.workspace else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+
+        let rows: Vec<AnyElement> = workspace
+            .views
+            .iter()
+            .enumerate()
+            .map(|(index, view)| {
+                let selected = self.current_view.as_deref() == Some(view.key.as_str());
+                let key = view.key.clone();
+                ListItem::new(("view-row", index), view.title.clone())
+                    .description(format!("{} · {}", view.view_type.label(), view.key))
+                    .selected(selected)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_view(key.clone(), window, cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+
+        let sidebar = div()
+            .w(px(288.0))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(colors.border)
+            .bg(colors.bg)
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(44.0))
+                    .px(px(16.0))
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Sm))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.fg)
+                            .child("Views"),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Xs))
+                            .text_color(colors.fg_subtle)
+                            .child(workspace.views.len().to_string()),
+                    ),
+            )
+            .child(
+                ScrollArea::new("views-scroll")
+                    .vertical()
+                    .flex_1()
+                    .min_h_0()
+                    .child(div().flex().flex_col().gap_0p5().p_2().children(rows)),
+            );
+
+        let main = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(self.diagram_header(cx));
+
+        let main = if self.edit_mode {
+            main.child(self.edit_toolbar(cx))
+        } else {
+            main
+        };
+        let main = main.child(self.diagram_body(window, cx));
+
+        div()
+            .size_full()
+            .flex()
+            .min_h_0()
+            .child(sidebar)
+            .child(main)
+            .into_any_element()
+    }
+
+    fn diagram_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let Some(view) = &self.resolved_view else {
+            return div().into_any_element();
+        };
+        let title = view.title.clone();
+        let description = view.description.clone();
+        let editable = view.editable;
+        let edit_mode = self.edit_mode;
+        let dirty = self.dirty.load(Ordering::Relaxed);
+
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_none()
+            .when(!edit_mode && editable, |actions| {
+                actions.child(
+                    Button::new("edit-layout", "Edit layout")
+                        .variant(ButtonVariant::Secondary)
+                        .size(ControlSize::Sm)
+                        .icon(IconName::Pencil)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_edit_mode(window, cx);
+                        })),
+                )
+            })
+            .when(!editable, |actions| {
+                actions.child(
+                    Badge::new(match view.view_type {
+                        crate::model::ViewType::Filtered => "Filtered",
+                        crate::model::ViewType::Image => "Image",
+                        _ => "Automatic layout",
+                    })
+                    .tone(Tone::Neutral),
+                )
+            })
+            .when(edit_mode, |actions| {
+                actions
+                    .child(
+                        Button::new("save-layout", "Save layout")
+                            .variant(ButtonVariant::Primary)
+                            .size(ControlSize::Sm)
+                            .icon(IconName::Save)
+                            .disabled(!dirty)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_layout(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("done-editing", "Done")
+                            .variant(ButtonVariant::Secondary)
+                            .size(ControlSize::Sm)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_edit_mode(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("discard-layout", "Discard")
+                            .variant(ButtonVariant::Ghost)
+                            .size(ControlSize::Sm)
+                            .disabled(!dirty)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.discard_edits(window, cx);
+                            })),
+                    )
+            });
+
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .px(px(18.0))
+            .py(px(12.0))
+            .border_b_1()
+            .border_color(colors.border)
+            .bg(colors.bg)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Xl))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.fg)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(title),
+                    )
+                    .when(!description.trim().is_empty(), |header| {
+                        header.child(
+                            div()
+                                .text_size(theme.text_size(TextSize::Sm))
+                                .text_color(colors.fg_muted)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(description),
+                        )
+                    }),
+            )
+            .child(actions)
+            .into_any_element()
+    }
+
+    fn edit_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let button = |id: &'static str, label: &'static str| {
+            Button::new(id, label)
+                .variant(ButtonVariant::Ghost)
+                .size(ControlSize::Sm)
+        };
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .flex_wrap()
+            .gap_1()
+            .px(px(14.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(colors.border)
+            .bg(colors.surface)
+            .child(
+                button("align-left", "Align left").on_click(cx.listener(|this, _, _, cx| {
+                    this.align_selected(AlignKind::Left, cx);
+                })),
+            )
+            .child(
+                button("align-h-center", "Centers ↔").on_click(cx.listener(|this, _, _, cx| {
+                    this.align_selected(AlignKind::CenterHorizontal, cx);
+                })),
+            )
+            .child(
+                button("align-right", "Align right").on_click(cx.listener(|this, _, _, cx| {
+                    this.align_selected(AlignKind::Right, cx);
+                })),
+            )
+            .child(
+                button("align-top", "Align top").on_click(cx.listener(|this, _, _, cx| {
+                    this.align_selected(AlignKind::Top, cx);
+                })),
+            )
+            .child(
+                button("align-v-center", "Centers ↕").on_click(cx.listener(|this, _, _, cx| {
+                    this.align_selected(AlignKind::CenterVertical, cx);
+                })),
+            )
+            .child(button("align-bottom", "Align bottom").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.align_selected(AlignKind::Bottom, cx);
+                },
+            )))
+            .child(div().h(px(18.0)).child(Divider::vertical()))
+            .child(button("distribute-h", "Distribute ↔").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.distribute_selected(DistributeKind::Horizontal, cx);
+                },
+            )))
+            .child(button("distribute-v", "Distribute ↕").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.distribute_selected(DistributeKind::Vertical, cx);
+                },
+            )))
+            .child(div().h(px(18.0)).child(Divider::vertical()))
+            .child(
+                button("calculate-layout", "Calculate layout").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.calculate_layout(cx);
+                    },
+                )),
+            )
+            .child(
+                button("undo-layout", "Undo").on_click(cx.listener(|this, _, _, cx| {
+                    this.undo(cx);
+                })),
+            )
+            .child(
+                button("redo-layout", "Redo").on_click(cx.listener(|this, _, _, cx| {
+                    this.redo(cx);
+                })),
+            )
+            .into_any_element()
+    }
+
+    fn diagram_body(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(view) = &self.resolved_view else {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    EmptyState::new("no-view", IconName::Network, "No diagram selected")
+                        .body("Pick a view in the drawer on the left."),
+                )
+                .into_any_element();
+        };
+        if let Some(image) = &view.image {
+            let mermaid = self
+                .workspace
+                .as_ref()
+                .and_then(|workspace| workspace.mermaid_source(image, self.dark));
+            return image_view_page(view, image.clone(), mermaid, cx);
+        }
+        if view.elements.is_empty() {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    EmptyState::new("empty-view", IconName::Network, "This view has no elements")
+                        .body("The workspace lists no placed elements for this view."),
+                )
+                .into_any_element();
+        }
+        if let Some(canvas) = &self.canvas {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .relative()
+                .child(canvas.clone())
+                .into_any_element();
+        }
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                EmptyState::new("canvas-missing", IconName::Network, "Diagram unavailable")
+                    .body("The view could not be drawn."),
+            )
+            .into_any_element()
+    }
+
+    fn docs_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(workspace) = &self.workspace else {
+            return div().into_any_element();
+        };
+        if workspace.sections.is_empty() {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    EmptyState::new(
+                        "no-docs",
+                        IconName::BookOpen,
+                        "No documentation in this workspace",
+                    )
+                    .body("Add a documentation section to workspace.json to read it here."),
+                )
+                .into_any_element();
+        }
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let selected = self
+            .selected_section
+            .as_ref()
+            .and_then(|key| {
+                workspace
+                    .sections
+                    .iter()
+                    .find(|section| &section.key == key)
+            })
+            .unwrap_or(&workspace.sections[0]);
+        let selected_key = selected.key.clone();
+        let body = without_leading_heading(&selected.content);
+        let outline = ely_gpui_component::documents::outline(&body);
+        let table_of_contents = (!outline.is_empty()).then(|| {
+            let mut toc = TableOfContents::new("doc-toc", &self.doc_sections);
+            for (anchor, label, depth) in outline {
+                toc = toc.entry(anchor, label, depth);
+            }
+            toc
+        });
+
+        let rows: Vec<AnyElement> = workspace
+            .sections
+            .iter()
+            .enumerate()
+            .map(|(index, section)| {
+                let key = section.key.clone();
+                ListItem::new(("doc-row", index), section.title.clone())
+                    .description(section.scope_label.clone())
+                    .selected(section.key == selected_key)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_section(key.clone(), cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+
+        let sidebar = div()
+            .w(px(310.0))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(colors.border)
+            .bg(colors.bg)
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .h(px(44.0))
+                    .px(px(16.0))
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Sm))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Documentation"),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Xs))
+                            .text_color(colors.fg_subtle)
+                            .child(workspace.sections.len().to_string()),
+                    ),
+            )
+            .child(
+                ScrollArea::new("docs-list-scroll")
+                    .vertical()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .p_2()
+                            .children(rows)
+                            .when_some(table_of_contents, |list, toc| {
+                                list.child(
+                                    div()
+                                        .mt_2()
+                                        .pt_2()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .border_t_1()
+                                        .border_color(colors.border)
+                                        .child(
+                                            div()
+                                                .px_3()
+                                                .text_size(theme.text_size(TextSize::Xs))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(colors.fg_subtle)
+                                                .child("On this page"),
+                                        )
+                                        .child(toc),
+                                )
+                            }),
+                    ),
+            );
+
+        let section_key = selected.key.clone();
+        let base: Arc<std::path::Path> = workspace
+            .path
+            .parent()
+            .map(Arc::from)
+            .unwrap_or_else(|| Arc::from(std::path::Path::new(".")));
+        let content = MarkdownRenderer::new(format!("doc-markdown-{section_key}"), body)
+            .base(base)
+            .sections(&self.doc_sections)
+            .on_link(cx.listener(|this, url, _, cx| {
+                this.open_markdown_link(url, cx);
+            }));
+
+        let main = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(colors.bg)
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px(px(32.0))
+                    .pt(px(24.0))
+                    .pb(px(16.0))
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Xs))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors.fg_subtle)
+                            .child(selected.scope_label.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Xxl))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.fg)
+                            .child(selected.title.clone()),
+                    ),
+            )
+            .child(
+                ScrollArea::new("docs-scroll")
+                    .vertical()
+                    .track_scroll(&self.doc_scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(860.0))
+                            .mx_auto()
+                            .px(px(32.0))
+                            .py(px(24.0))
+                            .child(content),
+                    ),
+            );
+
+        div()
+            .size_full()
+            .flex()
+            .min_h_0()
+            .child(sidebar)
+            .child(main)
+            .into_any_element()
+    }
+
+    fn decisions_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(workspace) = &self.workspace else {
+            return div().into_any_element();
+        };
+        if workspace.decisions.is_empty() {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    EmptyState::new(
+                        "no-decisions",
+                        IconName::GitBranch,
+                        "No decisions in this workspace",
+                    )
+                    .body("Decision records appear here when the workspace carries them."),
+                )
+                .into_any_element();
+        }
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let filtered: Vec<&Decision> = workspace
+            .decisions
+            .iter()
+            .filter(|decision| {
+                self.decision_filter
+                    .as_deref()
+                    .is_none_or(|scope| decision.scope_key == scope)
+            })
+            .collect();
+        let selected = self
+            .selected_decision
+            .as_ref()
+            .and_then(|key| {
+                filtered
+                    .iter()
+                    .copied()
+                    .find(|decision| &decision.key == key)
+            })
+            .or_else(|| filtered.first().copied())
+            .unwrap_or(&workspace.decisions[0]);
+        let selected_key = selected.key.clone();
+
+        let scopes: Vec<&str> = {
+            let mut seen = Vec::new();
+            for decision in &workspace.decisions {
+                if !seen.contains(&decision.scope_key.as_str()) {
+                    seen.push(decision.scope_key.as_str());
+                }
+            }
+            seen
+        };
+        let scope_choices: Vec<Choice> =
+            std::iter::once(Choice::new("", "All documentation scopes"))
+                .chain(scopes.iter().map(|scope| {
+                    let label = workspace
+                        .decisions
+                        .iter()
+                        .find(|decision| decision.scope_key == *scope)
+                        .map(|decision| decision.scope_label.clone())
+                        .unwrap_or_else(|| (*scope).to_string());
+                    Choice::new((*scope).to_string(), label)
+                }))
+                .collect();
+
+        let filter_value = self.decision_filter.clone().unwrap_or_default();
+        let filter_control = (scopes.len() > 1).then(|| {
+            Select::new("decision-scope-filter", scope_choices)
+                .selected(filter_value)
+                .placeholder("All documentation scopes")
+                .size(ControlSize::Sm)
+                .on_change(cx.listener(|this, value: &SharedString, _, cx| {
+                    this.set_decision_filter(value.to_string(), cx);
+                }))
+        });
+
+        let rows: Vec<AnyElement> = filtered
+            .iter()
+            .enumerate()
+            .map(|(index, decision)| {
+                let key = decision.key.clone();
+                ListItem::new(
+                    ("decision-row", index),
+                    format!("{}  {}", decision_number(&decision.number), decision.title),
+                )
+                .description(decision.scope_label.clone())
+                .selected(decision.key == selected_key)
+                .trailing(
+                    Badge::new(if decision.status.trim().is_empty() {
+                        "Draft"
+                    } else {
+                        decision.status.as_str()
+                    })
+                    .tone(status_tone(&decision.status))
+                    .dot(),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.select_decision(key.clone(), cx);
+                }))
+                .into_any_element()
+            })
+            .collect();
+
+        let sidebar = div()
+            .w(px(360.0))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .border_r_1()
+            .border_color(colors.border)
+            .bg(colors.bg)
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(theme.text_size(TextSize::Sm))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Decisions"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(theme.text_size(TextSize::Xs))
+                                    .text_color(colors.fg_subtle)
+                                    .child(filtered.len().to_string()),
+                            ),
+                    )
+                    .when_some(filter_control, |header, control| header.child(control)),
+            )
+            .child(
+                ScrollArea::new("decisions-list-scroll")
+                    .vertical()
+                    .flex_1()
+                    .min_h_0()
+                    .child(div().flex().flex_col().gap_0p5().p_2().children(rows)),
+            );
+
+        let base: Arc<std::path::Path> = workspace
+            .path
+            .parent()
+            .map(Arc::from)
+            .unwrap_or_else(|| Arc::from(std::path::Path::new(".")));
+        let body = without_leading_heading(&selected.content);
+        let content = MarkdownRenderer::new(format!("decision-markdown-{}", selected.key), body)
+            .base(base)
+            .on_link(cx.listener(|this, url, _, cx| {
+                this.open_markdown_link(url, cx);
+            }));
+
+        let main = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(colors.bg)
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .px(px(32.0))
+                    .pt(px(24.0))
+                    .pb(px(16.0))
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Badge::new(format!("ADR {}", decision_number(&selected.number)))
+                                    .tone(Tone::Neutral),
+                            )
+                            .child(
+                                Badge::new(if selected.status.trim().is_empty() {
+                                    "Draft"
+                                } else {
+                                    selected.status.as_str()
+                                })
+                                .tone(status_tone(&selected.status))
+                                .dot(),
+                            )
+                            .when(!selected.date.trim().is_empty(), |row| {
+                                row.child(
+                                    div()
+                                        .text_size(theme.text_size(TextSize::Sm))
+                                        .text_color(colors.fg_subtle)
+                                        .child(date_only(&selected.date)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Xxl))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.fg)
+                            .child(selected.title.clone()),
+                    ),
+            )
+            .child(
+                ScrollArea::new("decision-scroll")
+                    .vertical()
+                    .track_scroll(&self.decision_scroll)
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(860.0))
+                            .mx_auto()
+                            .px(px(32.0))
+                            .py(px(24.0))
+                            .child(content),
+                    ),
+            );
+
+        div()
+            .size_full()
+            .flex()
+            .min_h_0()
+            .child(sidebar)
+            .child(main)
+            .into_any_element()
+    }
+}
+
+fn choose_initial_page(workspace: &LoadedWorkspace, requested: Option<AppPage>) -> AppPage {
+    let has_docs = !workspace.sections.is_empty();
+    let has_decisions = !workspace.decisions.is_empty();
+    match requested {
+        Some(AppPage::Documentation) if has_docs => AppPage::Documentation,
+        Some(AppPage::Decisions) if has_decisions => AppPage::Decisions,
+        Some(AppPage::Diagrams) => AppPage::Diagrams,
+        Some(_) if !workspace.views.is_empty() => AppPage::Diagrams,
+        Some(AppPage::Documentation) if has_decisions => AppPage::Decisions,
+        _ if !workspace.views.is_empty() => AppPage::Diagrams,
+        _ if has_docs => AppPage::Documentation,
+        _ if has_decisions => AppPage::Decisions,
+        _ => AppPage::Diagrams,
+    }
+}
+
+fn image_view_page(
+    view: &ResolvedView,
+    image: crate::model::ImageContent,
+    mermaid: Option<String>,
+    cx: &mut Context<RenderizrApp>,
+) -> AnyElement {
+    let theme = cx.theme();
+    let colors = theme.colors.clone();
+    let content = image
+        .content
+        .clone()
+        .or_else(|| {
+            if cx.theme().is_dark() {
+                image.content_dark.clone()
+            } else {
+                image.content_light.clone()
+            }
+        })
+        .unwrap_or_default();
+    let preview = if content.is_empty() {
+        "This image view carries no content.".to_string()
+    } else {
+        content.chars().take(480).collect::<String>()
+    };
+
+    let body = if let Some(source) = mermaid {
+        let source = normalize_mermaid_source(&source);
+        div()
+            .rounded(theme.radius(Radius::Lg))
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.surface)
+            .p_4()
+            .child(Diagram::new(format!("mermaid-image-{}", view.key), source))
+            .into_any_element()
+    } else if let Some(image) = inline_image(&content) {
+        div()
+            .rounded(theme.radius(Radius::Lg))
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.surface)
+            .p_4()
+            .child(
+                ElyImage::new(format!("inline-image-{}", view.key), image)
+                    .fit(ObjectFit::Contain)
+                    .w_full()
+                    .h(px(520.0)),
+            )
+            .into_any_element()
+    } else {
+        let open_url = content.clone();
+        div()
+            .rounded(theme.radius(Radius::Lg))
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.surface)
+            .p_5()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(Badge::new("Image view").tone(Tone::Info))
+                    .when(image.content_type.is_some(), |row| {
+                        row.child(
+                            div()
+                                .text_size(theme.text_size(TextSize::Xs))
+                                .text_color(colors.fg_subtle)
+                                .child(image.content_type.clone().unwrap_or_default()),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(theme.text_size(TextSize::Sm))
+                    .text_color(colors.fg_muted)
+                    .child(
+                        "This image view does not carry Mermaid source or inline image data. Its stored reference is shown below.",
+                    ),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .rounded(theme.radius(Radius::Md))
+                    .bg(colors.sunken)
+                    .font_family(theme.mono_family.clone())
+                    .text_size(theme.text_size(TextSize::Xs))
+                    .text_color(colors.fg_muted)
+                    .child(preview),
+            )
+            .when(
+                content.starts_with("http://") || content.starts_with("https://"),
+                |card| {
+                    card.child(
+                        Button::new("open-image-source", "Open source")
+                            .variant(ButtonVariant::Secondary)
+                            .size(ControlSize::Sm)
+                            .icon(IconName::ExternalLink)
+                            .on_click(move |_, _, cx| cx.open_url(&open_url)),
+                    )
+                },
+            )
+            .into_any_element()
+    };
+
+    div()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .bg(colors.bg)
+        .child(
+            ScrollArea::new("image-view-scroll")
+                .vertical()
+                .size_full()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(1060.0))
+                        .mx_auto()
+                        .px(px(32.0))
+                        .py(px(32.0))
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child(
+                            div()
+                                .text_size(theme.text_size(TextSize::Xxl))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(view.title.clone()),
+                        )
+                        .when(!view.description.trim().is_empty(), |page| {
+                            page.child(
+                                div()
+                                    .text_size(theme.text_size(TextSize::Md))
+                                    .text_color(colors.fg_muted)
+                                    .child(view.description.clone()),
+                            )
+                        })
+                        .child(body),
+                ),
+        )
+        .into_any_element()
+}
+
+impl Render for RenderizrApp {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let font_family = theme.font_family.clone();
+        let base_size = theme.text_size(TextSize::Base);
+        let body = if let Some(error) = &self.load_error {
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_8()
+                .child(
+                    ErrorView::new(
+                        "workspace-load-error",
+                        IconName::TriangleAlert,
+                        "Could not open workspace",
+                    )
+                    .detail(error.clone()),
+                )
+                .into_any_element()
+        } else if self.workspace.is_some() {
+            match self.page {
+                AppPage::Diagrams => self.diagrams_page(window, cx),
+                AppPage::Documentation => self.docs_page(cx),
+                AppPage::Decisions => self.decisions_page(cx),
+            }
+        } else {
+            div().into_any_element()
+        };
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(colors.bg)
+            .text_color(colors.fg)
+            .font_family(font_family)
+            .text_size(base_size)
+            .child(self.header(cx))
+            .child(div().flex_1().min_h_0().child(body))
+            .child(ToastViewport::new("toasts", &self.toaster))
+    }
+}
+
+fn decision_number(id: &str) -> String {
+    if id.chars().all(|character| character.is_ascii_digit()) && !id.is_empty() {
+        let padded = format!("{id:0>4}");
+        padded
+    } else {
+        id.to_string()
+    }
+}
+
+fn status_tone(status: &str) -> Tone {
+    match status.trim().to_ascii_lowercase().as_str() {
+        "accepted" | "amended" | "approved" => Tone::Success,
+        "proposed" | "draft" => Tone::Info,
+        "rejected" | "deprecated" | "superseded" => Tone::Neutral,
+        _ => Tone::Warning,
+    }
+}
+
+fn without_leading_heading(markdown: &str) -> String {
+    let trimmed = markdown.trim_start();
+    let Some((line, rest)) = trimmed.split_once('\n') else {
+        return if trimmed.starts_with("# ") {
+            String::new()
+        } else {
+            trimmed.to_string()
+        };
+    };
+    if line.starts_with("# ") && line.trim().len() > 2 {
+        rest.trim_start_matches('\n').to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn date_only(value: &str) -> String {
+    let value = value.trim();
+    if value.is_empty() {
+        return String::new();
+    }
+    value.split(['T', ' ']).next().unwrap_or(value).to_string()
+}
+
+fn inline_image(content: &str) -> Option<Arc<gpui::Image>> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    let rest = content.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    if !meta.to_ascii_lowercase().contains(";base64") {
+        return None;
+    }
+    let mime = meta.split(';').next()?.trim();
+    let format = gpui::ImageFormat::from_mime_type(mime)?;
+    let bytes = STANDARD.decode(payload.trim()).ok()?;
+    Some(Arc::new(gpui::Image::from_bytes(format, bytes)))
+}
+
+fn normalize_mermaid_source(source: &str) -> String {
+    let mut output = String::with_capacity(source.len());
+    for line in source.split_inclusive('\n') {
+        let (line, newline) = match line.strip_suffix('\n') {
+            Some(line) => (line.strip_suffix('\r').unwrap_or(line), "\n"),
+            None => (line.strip_suffix('\r').unwrap_or(line), ""),
+        };
+        if let Some(colon) = line.find(':') {
+            let (left, right) = line.split_at(colon);
+            let mut cleaned = String::with_capacity(left.len());
+            let mut previous = None;
+            for character in left.chars() {
+                if matches!(previous, Some('>' | 'x' | ')')) && matches!(character, '+' | '-') {
+                    continue;
+                }
+                cleaned.push(character);
+                previous = Some(character);
+            }
+            output.push_str(&cleaned);
+            output.push_str(right);
+        } else {
+            output.push_str(line);
+        }
+        output.push_str(newline);
+    }
+    output
+}
+
+/// Builds the main window options for the application.
+pub fn window_options(cx: &mut App) -> WindowOptions {
+    let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Renderizr".into()),
+            ..TitlebarOptions::default()
+        }),
+        window_min_size: Some(Size::new(px(960.0), px(620.0))),
+        ..WindowOptions::default()
+    }
+}

@@ -78,3 +78,6 @@ yarn.lock
 
 # Specs live in GitHub issues; local drafts stay out of the repo
 /architecture/docs/specs/
+
+# Rust build output
+/target/
