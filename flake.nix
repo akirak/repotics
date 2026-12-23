@@ -49,7 +49,6 @@
                   ./build.rs
                   ./src
                   ./themes
-                  ./vendor
                 ];
               };
               nativeBuildInputs = [ pkgs.pkg-config ];

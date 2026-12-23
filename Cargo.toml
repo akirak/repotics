@@ -20,7 +20,7 @@ anyhow = "1"
 base64 = "0.22"
 ely-gpui-component = "=0.1.1"
 env_logger = "0.11"
-ferrum-flow = { path = "vendor/ferrum-flow" }
+ferrum-flow = { git = "https://github.com/akirak/ferrum-flow", branch = "renderizr" }
 flate2 = "1"
 gpui = { package = "gpui-pre", version = "=0.3.10", features = ["font-kit", "wayland", "x11"] }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.10", features = ["font-kit", "wayland", "x11"] }

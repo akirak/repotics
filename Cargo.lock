@@ -2229,6 +2229,7 @@ dependencies = [
 [[package]]
 name = "ferrum-flow"
 version = "0.3.1"
+source = "git+https://github.com/akirak/ferrum-flow?branch=renderizr#8073e0fe38491ffed6673c0074454b3085d3e7ea"
 dependencies = [
  "anyhow",
  "futures",

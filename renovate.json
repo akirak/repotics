@@ -8,7 +8,6 @@
         ":semanticCommitTypeAll(chore)"
     ],
     "enabledManagers": ["cargo", "github-actions"],
-    "ignorePaths": ["vendor/**"],
     "semanticCommits": "enabled",
     "semanticCommitType": "chore",
     "semanticCommitScope": "deps",
