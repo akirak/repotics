@@ -4,4 +4,5 @@ pub mod app;
 pub mod diagram;
 pub mod layout;
 pub mod model;
+pub mod project;
 pub mod style;

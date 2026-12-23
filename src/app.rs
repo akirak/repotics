@@ -1,7 +1,7 @@
 //! The native GPUI application: window shell, diagram page, documentation and decisions.
 
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -24,18 +24,20 @@ use ely_gpui_component::{
 use ferrum_flow::FlowCanvas;
 use gpui::{
     AnyElement, App, AppContext as _, Bounds, Context, Entity, FontWeight, IntoElement, ObjectFit,
-    ParentElement, Render, SharedString, Size, Styled, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, point, prelude::*, px, size,
+    ParentElement, PathPromptOptions, Render, SharedString, Size, Styled, Subscription,
+    TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, size,
 };
 
 use crate::{
     diagram::{self, AlignKind, DistributeKind},
     model::{Decision, LoadedWorkspace, ResolvedView},
+    project::{self, RecentProjects, WorkspaceKind},
 };
 
-/// The three reader pages.
+/// The four reader pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppPage {
+    Dashboard,
     Diagrams,
     Documentation,
     Decisions,
@@ -44,6 +46,7 @@ pub enum AppPage {
 impl AppPage {
     pub fn slug(self) -> &'static str {
         match self {
+            Self::Dashboard => "dashboard",
             Self::Diagrams => "diagrams",
             Self::Documentation => "docs",
             Self::Decisions => "adrs",
@@ -52,6 +55,7 @@ impl AppPage {
 
     pub fn from_slug(slug: &str) -> Option<Self> {
         match slug.trim().to_ascii_lowercase().as_str() {
+            "dashboard" => Some(Self::Dashboard),
             "diagrams" | "views" => Some(Self::Diagrams),
             "docs" | "documentation" => Some(Self::Documentation),
             "adrs" | "decisions" => Some(Self::Decisions),
@@ -63,6 +67,8 @@ impl AppPage {
 /// Command line choices applied when the window first opens.
 #[derive(Debug, Clone, Default)]
 pub struct StartupOptions {
+    pub project: Option<PathBuf>,
+    pub workspace: Option<PathBuf>,
     pub page: Option<AppPage>,
     pub view: Option<String>,
     pub edit: bool,
@@ -71,8 +77,15 @@ pub struct StartupOptions {
 
 /// The root view of the Renderizr desktop application.
 pub struct RenderizrApp {
+    startup: StartupOptions,
+    project_dir: Option<PathBuf>,
+    workspace_files: Vec<PathBuf>,
+    selected_workspace: Option<PathBuf>,
     workspace: Option<LoadedWorkspace>,
+    workspace_is_dsl: bool,
+    startup_error: Option<String>,
     load_error: Option<String>,
+    recent_projects: RecentProjects,
     page: AppPage,
     dark: bool,
     current_view: Option<String>,
@@ -91,72 +104,286 @@ pub struct RenderizrApp {
 }
 
 impl RenderizrApp {
-    /// Opens the workspace into the application view.
-    pub fn new(
-        path: PathBuf,
-        options: StartupOptions,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    /// Opens the project or the project wizard into the application view.
+    pub fn new(options: StartupOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let toaster = cx.new(|_| Toaster::default());
         let doc_scroll = gpui::ScrollHandle::new();
         let doc_sections = cx.new(|_| Sections::new(doc_scroll.clone()));
         let dark = options.dark || cx.theme().is_dark();
-        match LoadedWorkspace::load(&path) {
-            Ok(workspace) => {
-                let page = choose_initial_page(&workspace, options.page);
-                let view_key = options
-                    .view
-                    .clone()
+        let startup = if options.project.is_none() {
+            StartupOptions {
+                page: options.page,
+                view: options.view.clone(),
+                edit: options.edit,
+                dark,
+                ..Default::default()
+            }
+        } else {
+            StartupOptions {
+                dark,
+                ..Default::default()
+            }
+        };
+        let mut app = Self {
+            startup,
+            project_dir: None,
+            workspace_files: Vec::new(),
+            selected_workspace: None,
+            workspace: None,
+            workspace_is_dsl: false,
+            startup_error: None,
+            load_error: None,
+            recent_projects: RecentProjects::open(),
+            page: AppPage::Dashboard,
+            dark,
+            current_view: None,
+            resolved_view: None,
+            canvas: None,
+            canvas_subscription: None,
+            edit_mode: false,
+            dirty: Arc::new(AtomicBool::new(false)),
+            selected_section: None,
+            selected_decision: None,
+            decision_filter: None,
+            doc_scroll,
+            doc_sections,
+            decision_scroll: gpui::ScrollHandle::new(),
+            toaster,
+        };
+        if let Some(project_dir) = options.project {
+            app.open_project(
+                project_dir,
+                options.workspace,
+                options.page,
+                options.view,
+                options.edit,
+                true,
+                window,
+                cx,
+            );
+        }
+        app
+    }
+
+    fn open_project(
+        &mut self,
+        project: PathBuf,
+        explicit: Option<PathBuf>,
+        requested_page: Option<AppPage>,
+        requested_view: Option<String>,
+        requested_edit: bool,
+        initial: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !project.is_dir() {
+            let message = format!(
+                "Could not open project {}: not a directory",
+                project.display()
+            );
+            if initial {
+                self.startup_error = Some(message);
+            } else {
+                self.notify(message, Severity::Danger, cx);
+            }
+            return;
+        }
+        let Ok(project_dir) = project.canonicalize() else {
+            let message = format!("Could not resolve project {}", project.display());
+            if initial {
+                self.startup_error = Some(message);
+            } else {
+                self.notify(message, Severity::Danger, cx);
+            }
+            return;
+        };
+        self.startup_error = None;
+        self.clear_workspace_state(cx);
+        self.project_dir = Some(project_dir.clone());
+        self.workspace_files = project::discover_workspace_files(&project_dir);
+        self.page = AppPage::Dashboard;
+        if let Err(error) = self.recent_projects.record(&project_dir) {
+            log::warn!("Could not record recent project: {error:#}");
+        }
+        let explicit_path = match explicit {
+            Some(given) => match project::resolve_explicit_workspace(&project_dir, &given) {
+                Ok(path) => Some(path),
+                Err(error) => {
+                    self.load_error = Some(format!("{error:#}"));
+                    cx.notify();
+                    return;
+                }
+            },
+            None => None,
+        };
+        if let Some(path) = explicit_path {
+            if !self.workspace_files.contains(&path) {
+                self.workspace_files.push(path.clone());
+                project::sort_workspace_files(&mut self.workspace_files);
+            }
+            self.load_selected_workspace(
+                path,
+                requested_page,
+                requested_view,
+                requested_edit,
+                window,
+                cx,
+            );
+        } else if self.workspace_files.len() == 1 {
+            let path = self.workspace_files[0].clone();
+            self.load_selected_workspace(
+                path,
+                requested_page,
+                requested_view,
+                requested_edit,
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    fn clear_workspace_state(&mut self, cx: &mut Context<Self>) {
+        self.workspace = None;
+        self.workspace_is_dsl = false;
+        self.load_error = None;
+        self.selected_workspace = None;
+        self.current_view = None;
+        self.resolved_view = None;
+        self.canvas = None;
+        self.canvas_subscription = None;
+        self.edit_mode = false;
+        self.dirty.store(false, Ordering::Relaxed);
+        self.selected_section = None;
+        self.selected_decision = None;
+        self.decision_filter = None;
+        self.doc_scroll.set_offset(point(px(0.0), px(0.0)));
+        let scroll = self.doc_scroll.clone();
+        self.doc_sections = cx.new(|_| Sections::new(scroll));
+    }
+
+    fn load_selected_workspace(
+        &mut self,
+        path: PathBuf,
+        requested_page: Option<AppPage>,
+        requested_view: Option<String>,
+        requested_edit: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace = None;
+        self.workspace_is_dsl = false;
+        self.load_error = None;
+        self.selected_workspace = Some(path.clone());
+        self.current_view = None;
+        self.resolved_view = None;
+        self.canvas = None;
+        self.canvas_subscription = None;
+        self.edit_mode = false;
+        self.dirty.store(false, Ordering::Relaxed);
+        self.selected_section = None;
+        self.selected_decision = None;
+        self.decision_filter = None;
+        self.page = AppPage::Dashboard;
+        match project::load_workspace(&path) {
+            Ok((workspace, kind)) => {
+                self.workspace_is_dsl = kind == WorkspaceKind::Dsl;
+                let page = choose_initial_page(&workspace, requested_page);
+                let view_key = requested_view
                     .filter(|key| workspace.view(key).is_some())
                     .or_else(|| workspace.default_view.clone());
-                let selected_section = workspace.sections.first().map(|s| s.key.clone());
-                let selected_decision = workspace.decisions.first().map(|d| d.key.clone());
-                let mut app = Self {
-                    workspace: Some(workspace),
-                    load_error: None,
-                    page,
-                    dark,
-                    current_view: None,
-                    resolved_view: None,
-                    canvas: None,
-                    canvas_subscription: None,
-                    edit_mode: false,
-                    dirty: Arc::new(AtomicBool::new(false)),
-                    selected_section,
-                    selected_decision,
-                    decision_filter: None,
-                    doc_scroll,
-                    doc_sections,
-                    decision_scroll: gpui::ScrollHandle::new(),
-                    toaster,
-                };
-                app.edit_mode = options.edit;
-                if app.page == AppPage::Diagrams {
-                    app.load_view(view_key, false, None, window, cx);
+                self.selected_section = workspace.sections.first().map(|s| s.key.clone());
+                self.selected_decision = workspace.decisions.first().map(|d| d.key.clone());
+                self.doc_scroll.set_offset(point(px(0.0), px(0.0)));
+                let scroll = self.doc_scroll.clone();
+                self.doc_sections = cx.new(|_| Sections::new(scroll));
+                self.workspace = Some(workspace);
+                self.page = page;
+                self.edit_mode =
+                    requested_edit && !self.workspace_is_dsl && page == AppPage::Diagrams;
+                if page == AppPage::Diagrams {
+                    self.load_view(view_key, false, None, window, cx);
                 }
-                app
             }
-            Err(error) => Self {
-                workspace: None,
-                load_error: Some(format!("{error:#}")),
-                page: AppPage::Diagrams,
-                dark,
-                current_view: None,
-                resolved_view: None,
-                canvas: None,
-                canvas_subscription: None,
-                edit_mode: false,
-                dirty: Arc::new(AtomicBool::new(false)),
-                selected_section: None,
-                selected_decision: None,
-                decision_filter: None,
-                doc_scroll,
-                doc_sections,
-                decision_scroll: gpui::ScrollHandle::new(),
-                toaster,
-            },
+            Err(error) => {
+                self.load_error = Some(format!("{error:#}"));
+                self.page = AppPage::Dashboard;
+            }
         }
+        cx.notify();
+    }
+
+    fn select_workspace(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected_workspace.as_deref() == Some(path.as_path()) && self.workspace.is_some() {
+            return;
+        }
+        self.load_selected_workspace(path, None, None, false, window, cx);
+    }
+
+    fn open_recent_project(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if !path.is_dir() {
+            self.recent_projects.remove(&path);
+            self.notify(
+                format!("Project no longer exists: {}", path.display()),
+                Severity::Warning,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        self.open_project_from_wizard(path, window, cx);
+    }
+
+    fn open_project_from_wizard(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let page = self.startup.page.take();
+        let view = self.startup.view.take();
+        let edit = std::mem::take(&mut self.startup.edit);
+        self.open_project(path, None, page, view, edit, false, window, cx);
+    }
+
+    fn choose_project_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let options = PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(SharedString::from("Choose a project folder")),
+        };
+        let receiver = cx.prompt_for_paths(options);
+        let view = cx.entity().downgrade();
+        window
+            .spawn(cx, async move |cx| {
+                let chosen = match receiver.await {
+                    Ok(Ok(Some(mut paths))) => paths.pop(),
+                    Ok(Ok(None)) => None,
+                    Ok(Err(error)) => {
+                        log::error!("renderizr: folder picker failed: {error:#}");
+                        None
+                    }
+                    Err(_) => {
+                        log::error!("renderizr: folder picker closed without an answer");
+                        None
+                    }
+                };
+                let Some(path) = chosen else {
+                    return;
+                };
+                match cx.update(|window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.open_project_from_wizard(path, window, cx);
+                    })
+                }) {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) | Err(error) => {
+                        log::error!("renderizr: opening project failed: {error:#}");
+                    }
+                }
+            })
+            .detach();
     }
 
     fn load_view(
@@ -203,7 +430,8 @@ impl RenderizrApp {
                 }
             }
         }
-        let edit = forced_edit.unwrap_or(self.edit_mode) && resolved.editable;
+        let edit =
+            forced_edit.unwrap_or(self.edit_mode) && resolved.editable && !self.workspace_is_dsl;
         self.edit_mode = edit;
         self.current_view = Some(key);
         self.canvas_subscription = None;
@@ -228,6 +456,9 @@ impl RenderizrApp {
 
     fn select_page(&mut self, page: AppPage, window: &mut Window, cx: &mut Context<Self>) {
         if page == self.page {
+            return;
+        }
+        if page != AppPage::Dashboard && self.workspace.is_none() {
             return;
         }
         if self.edit_mode && self.dirty.load(Ordering::Relaxed) {
@@ -268,7 +499,8 @@ impl RenderizrApp {
         let editable = self
             .resolved_view
             .as_ref()
-            .is_some_and(|view| view.editable);
+            .is_some_and(|view| view.editable)
+            && !self.workspace_is_dsl;
         if !editable {
             return;
         }
@@ -294,6 +526,9 @@ impl RenderizrApp {
     }
 
     fn save_layout(&mut self, cx: &mut Context<Self>) {
+        if self.workspace_is_dsl {
+            return;
+        }
         let Some(workspace) = self.workspace.as_mut() else {
             return;
         };
@@ -486,11 +721,18 @@ impl RenderizrApp {
                     date_only(&workspace.workspace.last_modified_date)
                 ),
             ),
-            None => (
-                "Renderizr".to_string(),
-                "Native Structurizr workspace viewer".to_string(),
-                String::new(),
-            ),
+            None => match &self.project_dir {
+                Some(project) => (
+                    project_directory_name(project),
+                    String::new(),
+                    String::new(),
+                ),
+                None => (
+                    "Renderizr".to_string(),
+                    "Native Structurizr workspace viewer".to_string(),
+                    String::new(),
+                ),
+            },
         };
         let has_docs = self
             .workspace
@@ -501,13 +743,19 @@ impl RenderizrApp {
             .as_ref()
             .is_some_and(|workspace| !workspace.decisions.is_empty());
 
-        let mut segments = SegmentedControl::new("page-nav", self.page.slug())
-            .segment("diagrams", "Diagrams", None);
-        if has_docs {
-            segments = segments.segment("docs", "Documentation", None);
-        }
-        if has_decisions {
-            segments = segments.segment("adrs", "Decisions", None);
+        let mut segments = SegmentedControl::new("page-nav", self.page.slug()).segment(
+            "dashboard",
+            "Dashboard",
+            None,
+        );
+        if self.workspace.is_some() {
+            segments = segments.segment("diagrams", "Diagrams", None);
+            if has_docs {
+                segments = segments.segment("docs", "Documentation", None);
+            }
+            if has_decisions {
+                segments = segments.segment("adrs", "Decisions", None);
+            }
         }
         let segments = segments.size(ControlSize::Sm).on_change(cx.listener(
             |this, value: &SharedString, window, cx| {
@@ -701,7 +949,8 @@ impl RenderizrApp {
         };
         let title = view.title.clone();
         let description = view.description.clone();
-        let editable = view.editable;
+        let stored_layout = view.editable;
+        let editable = stored_layout && !self.workspace_is_dsl;
         let edit_mode = self.edit_mode;
         let dirty = self.dirty.load(Ordering::Relaxed);
 
@@ -721,7 +970,7 @@ impl RenderizrApp {
                         })),
                 )
             })
-            .when(!editable, |actions| {
+            .when(!stored_layout, |actions| {
                 actions.child(
                     Badge::new(match view.view_type {
                         crate::model::ViewType::Filtered => "Filtered",
@@ -1375,12 +1624,195 @@ impl RenderizrApp {
             .child(main)
             .into_any_element()
     }
+
+    fn dashboard_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(project) = &self.project_dir else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .px(px(18.0))
+            .py(px(12.0))
+            .border_b_1()
+            .border_color(colors.border)
+            .bg(colors.bg)
+            .child(
+                div()
+                    .text_size(theme.text_size(TextSize::Lg))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors.fg)
+                    .child("Workspace files"),
+            )
+            .child(
+                div()
+                    .text_size(theme.text_size(TextSize::Xs))
+                    .text_color(colors.fg_subtle)
+                    .child(self.workspace_files.len().to_string()),
+            );
+        if self.workspace_files.is_empty() {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .child(header)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_8()
+                        .child(
+                            EmptyState::new(
+                                "no-workspace-files",
+                                IconName::FolderOpen,
+                                "No workspace files in this project",
+                            )
+                            .body("This project has no workspace.json or *.dsl file yet."),
+                        ),
+                )
+                .into_any_element();
+        }
+        let rows: Vec<AnyElement> = self
+            .workspace_files
+            .iter()
+            .enumerate()
+            .map(|(index, file)| {
+                let selected = self.selected_workspace.as_deref() == Some(file.as_path());
+                let relative = file.strip_prefix(project).unwrap_or(file);
+                let title = relative.to_string_lossy().into_owned();
+                let description = file.to_string_lossy().into_owned();
+                let path = file.clone();
+                ListItem::new(("workspace-file", index), title)
+                    .description(description)
+                    .selected(selected)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_workspace(path.clone(), window, cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                ScrollArea::new("workspace-files-scroll")
+                    .vertical()
+                    .flex_1()
+                    .min_h_0()
+                    .child(div().flex().flex_col().gap_0p5().p_4().children(rows)),
+            )
+            .into_any_element()
+    }
+
+    fn wizard_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let recent_rows: Vec<AnyElement> = self
+            .recent_projects
+            .entries()
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                let title = project_directory_name(path);
+                let description = path.to_string_lossy().into_owned();
+                let path = path.clone();
+                ListItem::new(("recent-project", index), title)
+                    .description(description)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_recent_project(path.clone(), window, cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+        let recent_section = if recent_rows.is_empty() {
+            div()
+                .text_size(theme.text_size(TextSize::Sm))
+                .text_color(colors.fg_muted)
+                .child("No recent projects yet.")
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(theme.text_size(TextSize::Xs))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.fg_subtle)
+                        .child("Recent projects"),
+                )
+                .child(
+                    ScrollArea::new("recent-projects-scroll")
+                        .vertical()
+                        .max_h(px(360.0))
+                        .child(div().flex().flex_col().gap_0p5().children(recent_rows)),
+                )
+                .into_any_element()
+        };
+        div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_8()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(560.0))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Xxl))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.fg)
+                            .child("Renderizr"),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Md))
+                            .text_color(colors.fg_muted)
+                            .child("Open a project folder to browse its Structurizr workspaces."),
+                    )
+                    .child(
+                        Button::new("open-project-folder", "Open folder")
+                            .variant(ButtonVariant::Primary)
+                            .size(ControlSize::Md)
+                            .icon(IconName::FolderOpen)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.choose_project_folder(window, cx);
+                            })),
+                    )
+                    .child(recent_section),
+            )
+            .into_any_element()
+    }
+}
+
+fn project_directory_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 fn choose_initial_page(workspace: &LoadedWorkspace, requested: Option<AppPage>) -> AppPage {
     let has_docs = !workspace.sections.is_empty();
     let has_decisions = !workspace.decisions.is_empty();
     match requested {
+        Some(AppPage::Dashboard) => AppPage::Dashboard,
         Some(AppPage::Documentation) if has_docs => AppPage::Documentation,
         Some(AppPage::Decisions) if has_decisions => AppPage::Decisions,
         Some(AppPage::Diagrams) => AppPage::Diagrams,
@@ -1546,6 +1978,48 @@ impl Render for RenderizrApp {
         let colors = theme.colors.clone();
         let font_family = theme.font_family.clone();
         let base_size = theme.text_size(TextSize::Base);
+        if let Some(error) = &self.startup_error {
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(colors.bg)
+                .text_color(colors.fg)
+                .font_family(font_family)
+                .text_size(base_size)
+                .child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_8()
+                        .child(
+                            ErrorView::new(
+                                "project-load-error",
+                                IconName::TriangleAlert,
+                                "Could not open project",
+                            )
+                            .detail(error.clone()),
+                        ),
+                )
+                .child(ToastViewport::new("toasts", &self.toaster))
+                .into_any_element();
+        }
+        if self.project_dir.is_none() {
+            let body = self.wizard_page(cx);
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .bg(colors.bg)
+                .text_color(colors.fg)
+                .font_family(font_family)
+                .text_size(base_size)
+                .child(body)
+                .child(ToastViewport::new("toasts", &self.toaster))
+                .into_any_element();
+        }
         let body = if let Some(error) = &self.load_error {
             div()
                 .size_full()
@@ -1562,14 +2036,13 @@ impl Render for RenderizrApp {
                     .detail(error.clone()),
                 )
                 .into_any_element()
-        } else if self.workspace.is_some() {
+        } else {
             match self.page {
+                AppPage::Dashboard => self.dashboard_page(cx),
                 AppPage::Diagrams => self.diagrams_page(window, cx),
                 AppPage::Documentation => self.docs_page(cx),
                 AppPage::Decisions => self.decisions_page(cx),
             }
-        } else {
-            div().into_any_element()
         };
 
         div()
@@ -1583,6 +2056,7 @@ impl Render for RenderizrApp {
             .child(self.header(cx))
             .child(div().flex_1().min_h_0().child(body))
             .child(ToastViewport::new("toasts", &self.toaster))
+            .into_any_element()
     }
 }
 

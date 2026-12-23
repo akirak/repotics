@@ -2,12 +2,12 @@
 
 [![ci](https://img.shields.io/github/actions/workflow/status/FormulaMonks/renderizr/ci.yml?branch=main&label=ci&style=flat-square)](https://github.com/FormulaMonks/renderizr/actions/workflows/ci.yml) [![license](https://img.shields.io/github/license/FormulaMonks/renderizr?style=flat-square)](LICENSE)
 
-Renderizr is a native desktop application in Rust for [Structurizr](https://structurizr.com/) workspaces. It opens a `workspace.json`, draws its views on a GPUI canvas with [FerrumFlow](https://github.com/tu6ge/ferrum-flow), and renders the workspace's documentation and architecture decisions. Edit mode moves a stored layout and saves it back to the file.
+Renderizr is a native desktop application in Rust for [Structurizr](https://structurizr.com/) workspaces. It opens a project directory, finds its workspace JSON or DSL files, draws their views on a GPUI canvas with [FerrumFlow](https://github.com/tu6ge/ferrum-flow), and renders the workspaces' documentation and architecture decisions. Edit mode moves a stored layout in a JSON workspace and saves it back to the file.
 
 ```bash
-cargo run -- architecture/workspace.json
-cargo run -- architecture/workspace.json --page docs --theme dark
-cargo run -- architecture/workspace.json --view Container-001 --edit
+cargo run -- .
+cargo run -- . --page docs --theme dark
+cargo run -- . --view Container-001 --edit
 ```
 
 ## Development
@@ -16,7 +16,7 @@ The crate builds with Cargo; a Nix flake pins the toolchain and the native libra
 
 ```bash
 cargo test
-cargo run -- architecture/workspace.json
+cargo run -- .
 ```
 
 ## Contributing

@@ -1,0 +1,489 @@
+//! Project workspace discovery, explicit workspace resolution, recent projects and DSL export.
+
+use std::{
+    env,
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context as _, Result, anyhow, bail};
+
+use crate::model::LoadedWorkspace;
+
+const RECENT_LIMIT: usize = 10;
+const SKIPPED_DIRECTORIES: &[&str] = &["target", "node_modules"];
+
+/// The storage format of a workspace file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceKind {
+    Json,
+    Dsl,
+}
+
+impl WorkspaceKind {
+    /// Classifies an explicit workspace file by its extension.
+    pub fn of(path: &Path) -> Option<Self> {
+        let extension = path.extension()?.to_str()?;
+        if extension.eq_ignore_ascii_case("dsl") {
+            Some(Self::Dsl)
+        } else if extension.eq_ignore_ascii_case("json") {
+            Some(Self::Json)
+        } else {
+            None
+        }
+    }
+}
+
+/// Finds every `workspace.json` and `*.dsl` file under `project`, recursively.
+pub fn discover_workspace_files(project: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![project.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if file_type.is_dir() {
+                if !should_skip_directory(&name) {
+                    pending.push(entry.path());
+                }
+            } else if file_type.is_file() && is_discovered_workspace_file(&name) {
+                found.push(entry.path());
+            }
+        }
+    }
+    sort_workspace_files(&mut found);
+    found
+}
+
+/// Puts `workspace.json` and `workspace.dsl` before other matches.
+pub fn sort_workspace_files(files: &mut Vec<PathBuf>) {
+    files.sort_by(|left, right| sort_key(left).cmp(&sort_key(right)));
+}
+
+fn sort_key(path: &Path) -> (u8, String) {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let rank = if name == "workspace.json" || name == "workspace.dsl" {
+        0
+    } else {
+        1
+    };
+    (rank, path.to_string_lossy().into_owned())
+}
+
+fn should_skip_directory(name: &str) -> bool {
+    name.starts_with('.') || SKIPPED_DIRECTORIES.contains(&name)
+}
+
+fn is_discovered_workspace_file(name: &str) -> bool {
+    name == "workspace.json"
+        || Path::new(name)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("dsl"))
+}
+
+/// Resolves the `-w` path against the project directory and validates it.
+pub fn resolve_explicit_workspace(project: &Path, given: &Path) -> Result<PathBuf> {
+    let candidate = if given.is_absolute() {
+        given.to_path_buf()
+    } else {
+        project.join(given)
+    };
+    if !candidate.is_file() {
+        bail!("Workspace file not found: {}", candidate.display());
+    }
+    if WorkspaceKind::of(&candidate).is_none() {
+        bail!(
+            "Workspace file must be JSON or DSL: {}",
+            candidate.display()
+        );
+    }
+    candidate
+        .canonicalize()
+        .with_context(|| format!("Resolving workspace file {}", candidate.display()))
+}
+
+/// Loads a JSON or DSL workspace file, converting DSL through Structurizr's tools.
+pub fn load_workspace(path: &Path) -> Result<(LoadedWorkspace, WorkspaceKind)> {
+    let cli = env::var_os("STRUCTURIZR_CLI").filter(|value| !value.is_empty());
+    load_workspace_with_cli(path, cli)
+}
+
+fn load_workspace_with_cli(
+    path: &Path,
+    cli: Option<OsString>,
+) -> Result<(LoadedWorkspace, WorkspaceKind)> {
+    let kind = WorkspaceKind::of(path)
+        .ok_or_else(|| anyhow!("Workspace file must be JSON or DSL: {}", path.display()))?;
+    match kind {
+        WorkspaceKind::Json => Ok((LoadedWorkspace::load(path)?, kind)),
+        WorkspaceKind::Dsl => {
+            let text = export_dsl_to_json(path, cli)?;
+            let workspace = LoadedWorkspace::from_text(path.to_path_buf(), &text)?;
+            Ok((workspace, kind))
+        }
+    }
+}
+
+fn export_dsl_to_json(dsl: &Path, cli: Option<OsString>) -> Result<String> {
+    let temp = TempDir::new("renderizr-dsl")?;
+    let output_dir = temp.path().join("output");
+    fs::create_dir_all(&output_dir)
+        .with_context(|| format!("Creating temporary directory {}", output_dir.display()))?;
+    let dsl_argument = dsl.canonicalize().unwrap_or_else(|_| dsl.to_path_buf());
+    let mut args: Vec<OsString> = vec!["export".into(), "-f".into(), "json".into()];
+    args.push("-o".into());
+    args.push(output_dir.as_os_str().to_os_string());
+    args.push("-w".into());
+    args.push(dsl_argument.into_os_string());
+
+    let mut command = structurizr_command(cli);
+    command.args(&args);
+    if let Some(parent) = dsl.parent() {
+        command.current_dir(parent);
+    }
+    let output = command.output().with_context(|| {
+        format!(
+            "Running Structurizr tools to export {}; set STRUCTURIZR_CLI or install structurizr-cli on PATH",
+            dsl.display()
+        )
+    })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() {
+            stderr
+        } else if !stdout.is_empty() {
+            stdout
+        } else {
+            format!("exit status {}", output.status)
+        };
+        bail!(
+            "structurizr-cli could not export {}: {detail}",
+            dsl.display()
+        );
+    }
+    let exported = output_dir.join("workspace.json");
+    fs::read_to_string(&exported)
+        .with_context(|| format!("Reading exported workspace from {}", exported.display()))
+}
+
+fn structurizr_command(cli: Option<OsString>) -> Command {
+    match cli {
+        Some(cli) => {
+            #[cfg(unix)]
+            {
+                let mut command = Command::new("sh");
+                command
+                    .arg("-c")
+                    .arg(format!("{} \"$@\"", cli.to_string_lossy()))
+                    .arg("renderizr-structurizr-cli");
+                command
+            }
+            #[cfg(not(unix))]
+            {
+                let mut parts = cli.to_string_lossy().split_whitespace().map(OsString::from);
+                if let Some(program) = parts.next() {
+                    let mut command = Command::new(program);
+                    command.args(parts);
+                    command
+                } else {
+                    Command::new("structurizr-cli")
+                }
+            }
+        }
+        None => Command::new("structurizr-cli"),
+    }
+}
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Result<Self> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or_default();
+        let path =
+            env::temp_dir().join(format!("{prefix}-{}-{nanos}-{serial}", std::process::id()));
+        fs::create_dir(&path)
+            .with_context(|| format!("Creating temporary directory {}", path.display()))?;
+        Ok(Self { path })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// The per-user list of recently opened projects.
+#[derive(Debug)]
+pub struct RecentProjects {
+    store_path: Option<PathBuf>,
+    entries: Vec<PathBuf>,
+}
+
+impl RecentProjects {
+    /// Loads the recent list from the app's data directory under `XDG_DATA_HOME`.
+    pub fn open() -> Self {
+        let store_path =
+            dirs::data_dir().map(|dir| dir.join("renderizr").join("recent-projects.json"));
+        Self::load_from(store_path)
+    }
+
+    fn load_from(store_path: Option<PathBuf>) -> Self {
+        let mut entries = Vec::new();
+        let mut rewrite = false;
+        if let Some(store_path) = &store_path
+            && let Ok(text) = fs::read_to_string(store_path)
+        {
+            match serde_json::from_str::<Vec<String>>(&text) {
+                Ok(paths) => {
+                    for raw in paths {
+                        if let Some(canonical) = canonical_project(&PathBuf::from(raw)) {
+                            if entries.contains(&canonical) {
+                                rewrite = true;
+                            } else {
+                                entries.push(canonical);
+                            }
+                        } else {
+                            rewrite = true;
+                        }
+                    }
+                    if entries.len() > RECENT_LIMIT {
+                        entries.truncate(RECENT_LIMIT);
+                        rewrite = true;
+                    }
+                }
+                Err(_) => rewrite = true,
+            }
+        }
+        let recent = Self {
+            store_path,
+            entries,
+        };
+
+        if rewrite && let Err(error) = recent.save() {
+            log::warn!("Could not persist recent projects: {error:#}");
+        }
+        recent
+    }
+
+    /// The project directories, newest first.
+    pub fn entries(&self) -> &[PathBuf] {
+        &self.entries
+    }
+
+    /// Records a successfully opened project, moving it to the top.
+    pub fn record(&mut self, project: &Path) -> Result<()> {
+        let canonical = canonical_project(project)
+            .ok_or_else(|| anyhow!("Project directory not found: {}", project.display()))?;
+        self.entries.retain(|entry| entry != &canonical);
+        self.entries.insert(0, canonical);
+        self.entries.truncate(RECENT_LIMIT);
+        self.save()
+    }
+
+    /// Removes a project that no longer exists from the list.
+    pub fn remove(&mut self, project: &Path) {
+        let canonical = canonical_project(project).unwrap_or_else(|| project.to_path_buf());
+        self.entries
+            .retain(|entry| entry != project && entry != &canonical);
+        if let Err(error) = self.save() {
+            log::warn!("Could not persist recent projects: {error:#}");
+        }
+    }
+
+    fn save(&self) -> Result<()> {
+        let Some(store_path) = &self.store_path else {
+            return Ok(());
+        };
+        if let Some(parent) = store_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Creating data directory {}", parent.display()))?;
+        }
+        let paths: Vec<String> = self
+            .entries
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        let text = serde_json::to_string_pretty(&paths)?;
+        fs::write(store_path, format!("{text}\n"))
+            .with_context(|| format!("Writing recent projects {}", store_path.display()))
+    }
+}
+
+fn canonical_project(path: &Path) -> Option<PathBuf> {
+    if !path.is_dir() {
+        return None;
+    }
+    path.canonicalize().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, content: &str) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, content).unwrap();
+    }
+
+    fn labels(project: &Path, files: &[PathBuf]) -> Vec<String> {
+        files
+            .iter()
+            .map(|path| {
+                path.strip_prefix(project)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn discovers_workspace_files_and_skips_generated_directories() {
+        let temp = TempDir::new("renderizr-discovery").unwrap();
+        let root = temp.path();
+        write(&root.join("workspace.json"), "{}");
+        write(&root.join("architecture/workspace.json"), "{}");
+        write(&root.join("architecture/workspace.dsl"), "");
+        write(&root.join("teams/orders.dsl"), "");
+        write(&root.join("other.json"), "{}");
+        write(&root.join("target/workspace.json"), "{}");
+        write(&root.join("node_modules/workspace.json"), "{}");
+        write(&root.join(".hidden/workspace.json"), "{}");
+
+        let found = discover_workspace_files(root);
+        assert_eq!(
+            labels(root, &found),
+            vec![
+                "architecture/workspace.dsl",
+                "architecture/workspace.json",
+                "workspace.json",
+                "teams/orders.dsl",
+            ]
+        );
+    }
+
+    #[test]
+    fn resolves_explicit_workspace_against_project() {
+        let temp = TempDir::new("renderizr-explicit").unwrap();
+        let root = temp.path();
+        write(&root.join("architecture/workspace.dsl"), "");
+        write(&root.join("notes.txt"), "");
+
+        let resolved =
+            resolve_explicit_workspace(root, Path::new("architecture/workspace.dsl")).unwrap();
+        assert_eq!(
+            resolved,
+            root.join("architecture/workspace.dsl")
+                .canonicalize()
+                .unwrap()
+        );
+        assert!(resolve_explicit_workspace(root, Path::new("missing.json")).is_err());
+        assert!(resolve_explicit_workspace(root, Path::new("notes.txt")).is_err());
+    }
+
+    #[test]
+    fn recent_projects_dedupe_cap_and_prune() {
+        let temp = TempDir::new("renderizr-recent").unwrap();
+        let store = temp.path().join("data/recent-projects.json");
+        let mut recent = RecentProjects::load_from(Some(store.clone()));
+        assert!(recent.entries().is_empty());
+
+        let mut projects = Vec::new();
+        for index in 0..12 {
+            let project = temp.path().join(format!("project-{index}"));
+            fs::create_dir_all(&project).unwrap();
+            projects.push(project.canonicalize().unwrap());
+        }
+        for project in &projects {
+            recent.record(project).unwrap();
+        }
+        assert_eq!(recent.entries().len(), RECENT_LIMIT);
+        assert_eq!(recent.entries()[0], projects[11]);
+        assert!(!recent.entries().contains(&projects[0]));
+        assert!(!recent.entries().contains(&projects[1]));
+
+        recent.record(&projects[5]).unwrap();
+        assert_eq!(recent.entries().len(), RECENT_LIMIT);
+        assert_eq!(recent.entries()[0], projects[5]);
+        assert_eq!(
+            recent
+                .entries()
+                .iter()
+                .filter(|entry| **entry == projects[5])
+                .count(),
+            1
+        );
+
+        fs::remove_dir_all(&projects[3]).unwrap();
+        let reloaded = RecentProjects::load_from(Some(store.clone()));
+        assert!(!reloaded.entries().contains(&projects[3]));
+        let saved: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(&store).unwrap()).unwrap();
+        assert!(!saved.iter().any(|entry| entry.ends_with("project-3")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn exports_dsl_through_configured_command() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("renderizr-dsl").unwrap();
+        let dsl = temp.path().join("architecture/workspace.dsl");
+        write(&dsl, "workspace { }");
+        let script = temp.path().join("fake-structurizr");
+        write(
+            &script,
+            "#!/bin/sh\n\
+             out=\"\"\n\
+             while [ $# -gt 0 ]; do\n\
+               case \"$1\" in -o) shift; out=\"$1\";; esac\n\
+               shift\n\
+             done\n\
+             mkdir -p \"$out\"\n\
+             printf '{\"name\":\"Converted\"}' > \"$out/workspace.json\"\n",
+        );
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (workspace, kind) =
+            load_workspace_with_cli(&dsl, Some(script.into_os_string())).unwrap();
+        assert_eq!(kind, WorkspaceKind::Dsl);
+        assert_eq!(workspace.workspace.name, "Converted");
+
+        let failing = temp.path().join("failing-structurizr");
+        write(&failing, "#!/bin/sh\necho boom >&2\nexit 3\n");
+        fs::set_permissions(&failing, fs::Permissions::from_mode(0o755)).unwrap();
+        let error = load_workspace_with_cli(&dsl, Some(failing.into_os_string()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("boom"), "unexpected error: {error}");
+    }
+}

@@ -16,15 +16,18 @@ const USAGE: &str = "\
 Renderizr — native GPUI viewer for Structurizr workspaces
 
 USAGE:
-    renderizr [workspace.json] [OPTIONS]
+    renderizr [PROJECT_DIR] [OPTIONS]
 
 OPTIONS:
-    -p, --page <diagrams|docs|adrs>    Open on this page
-        --view <key>                  Open this view on the diagrams page
-        --edit                        Open the editable view in layout edit mode
-        --theme <light|dark>          Start in light or dark mode
-    -h, --help                        Print this help
-    -V, --version                     Print the version
+    -w, --structurizr-workspace <file>        Open this workspace JSON or DSL file
+    -p, --page <dashboard|diagrams|docs|adrs>  Open on this page
+        --view <key>                          Open this view on the diagrams page
+        --edit                                Open the editable view in layout edit mode
+        --theme <light|dark>                  Start in light or dark mode
+    -h, --help                                Print this help
+    -V, --version                             Print the version
+
+Without PROJECT_DIR, Renderizr opens the project wizard.
 ";
 
 fn main() -> Result<()> {
@@ -38,9 +41,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let path = parsed.path.unwrap_or_else(default_workspace);
     let dark = parsed.theme == Some(true);
     let startup = StartupOptions {
+        project: parsed.project,
+        workspace: parsed.workspace,
         page: parsed.page,
         view: parsed.view,
         edit: parsed.edit,
@@ -56,7 +60,7 @@ fn main() -> Result<()> {
         Theme::set_mode_now(if dark { Mode::Dark } else { Mode::Light }, cx);
         let options = window_options(cx);
         let opened = cx.open_window(options, |window, cx| {
-            cx.new(|cx| RenderizrApp::new(path.clone(), startup.clone(), window, cx))
+            cx.new(|cx| RenderizrApp::new(startup.clone(), window, cx))
         });
         if let Err(error) = opened {
             log::error!("renderizr: could not open window: {error:#}");
@@ -69,7 +73,8 @@ fn main() -> Result<()> {
 
 #[derive(Default)]
 struct ParsedArgs {
-    path: Option<PathBuf>,
+    project: Option<PathBuf>,
+    workspace: Option<PathBuf>,
     page: Option<AppPage>,
     view: Option<String>,
     edit: bool,
@@ -86,14 +91,19 @@ fn parse_args() -> Result<ParsedArgs> {
             "-h" | "--help" => parsed.help = true,
             "-V" | "--version" => parsed.version = true,
             "--edit" => parsed.edit = true,
+            "-w" | "--structurizr-workspace" => {
+                parsed.workspace = Some(PathBuf::from(
+                    args.next()
+                        .with_context(|| format!("{arg} needs a workspace file"))?,
+                ));
+            }
             "-p" | "--page" => {
-                let value = args
-                    .next()
-                    .with_context(|| format!("{arg} needs a page: diagrams, docs or adrs"))?;
-                parsed.page =
-                    Some(AppPage::from_slug(&value).ok_or_else(|| {
-                        anyhow!("Unknown page {value}; use diagrams, docs or adrs")
-                    })?);
+                let value = args.next().with_context(|| {
+                    format!("{arg} needs a page: dashboard, diagrams, docs or adrs")
+                })?;
+                parsed.page = Some(AppPage::from_slug(&value).ok_or_else(|| {
+                    anyhow!("Unknown page {value}; use dashboard, diagrams, docs or adrs")
+                })?);
             }
             "--view" | "-v" => {
                 parsed.view = Some(
@@ -113,22 +123,12 @@ fn parse_args() -> Result<ParsedArgs> {
             }
             other if other.starts_with('-') => bail!("Unknown flag {other}\n\n{USAGE}"),
             other => {
-                if parsed.path.is_some() {
-                    bail!("Expected one workspace, got another: {other}");
+                if parsed.project.is_some() {
+                    bail!("Expected one project directory, got another: {other}");
                 }
-                parsed.path = Some(PathBuf::from(other));
+                parsed.project = Some(PathBuf::from(other));
             }
         }
     }
     Ok(parsed)
-}
-
-fn default_workspace() -> PathBuf {
-    for candidate in ["architecture/workspace.json", "workspace.json"] {
-        let path = PathBuf::from(candidate);
-        if path.is_file() {
-            return path;
-        }
-    }
-    PathBuf::from("architecture/workspace.json")
 }

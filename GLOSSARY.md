@@ -5,8 +5,14 @@ Renderizr turns a Structurizr workspace into a static site or a single self-cont
 ## Language
 
 **Workspace**:
-The Structurizr model, views, styles and documentation that Renderizr receives as JSON. The sole source of truth for what Renderizr draws.
-_Avoid_: project, architecture file
+The Structurizr model, views, styles and documentation that Renderizr receives from a **Workspace file**. The sole source of truth for what Renderizr draws.
+_Avoid_: architecture file
+
+**Project**:
+A directory containing source code that holds zero or more **Workspace file**s. A project with no **Workspace file** is blank.
+
+**Workspace file**:
+A file holding one **Workspace**, either a `workspace.json` JSON file or a Structurizr DSL file (`*.dsl`).
 
 **Workspace scope**:
 The kind of workspace Structurizr records in `configuration.scope`. A landscape scoped workspace maps the people and software systems of an enterprise and holds no containers, and no documentation or decisions of a software system. A software system scoped workspace details one software system. An unscoped workspace sets no scope. Renderizr renders a lone workspace of any scope, or a set: one landscape scoped workspace, where the reader lands, and the software system scoped workspaces it maps.
