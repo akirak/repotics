@@ -156,7 +156,7 @@ The engine routes edges with ELK's orthogonal router[^elk].
 
 Attach screenshots with the GitHub CLI[^attach]: `gh pr create`, `gh pr edit` and `gh pr comment` take `--attach`, upload the file and rewrite its local path in the body to the uploaded URL. You need push access to the repository.
 
-1. Capture each screenshot into your scratchpad while you check the change by hand. The `verify-renderizr` skill drives the rendered site in headless Chrome and saves screenshots. Name each file by what it shows: `before-containers-view.png`, `after-containers-view.png`.
+1. Capture each screenshot into your scratchpad while you check the change by hand. Name each file by what it shows: `before-containers-view.png`, `after-containers-view.png`.
 2. Reference each file in the body at the step that shows it, with a relative path and alt text that says what the reviewer should notice:
 
     ```markdown

@@ -1,1 +1,0 @@
-Architect = person "Architect" "Develops a solution"

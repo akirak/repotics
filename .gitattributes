@@ -2,9 +2,6 @@
 # core.autocrlf=true checks out CRLF.
 * text=auto eol=lf
 
-# Generated from the AWS Architecture Icons.
-themes/aws-2026-07-31.json linguist-generated -diff
-
 # Binary, so never line-ending-converted.
 *.png binary
 *.woff2 binary

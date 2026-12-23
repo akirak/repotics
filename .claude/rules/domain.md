@@ -17,10 +17,7 @@ Single-context repo:
 /
 ├── GLOSSARY.md
 ├── architecture/
-│   ├── workspace.dsl          ← `!adrs decisions` imports the folder below
 │   └── decisions/
-│       ├── 0001-record-architecture-decisions.md
-│       └── 0002-draw-diagrams-from-workspace-semantics.md
 └── src/
 ```
 

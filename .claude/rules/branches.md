@@ -1,6 +1,6 @@
 # Branches
 
-How to name every branch created in this repo, by hand or by an agent. `CONTRIBUTING.md` holds the same rule under _Branches_.
+How to name every branch created in this repo, by hand or by an agent.
 
 Name the branch `<type>/<issue>/<short-description>`, for example `feat/42/resolve-view` or `fix/57/hash-routes-under-file`.
 

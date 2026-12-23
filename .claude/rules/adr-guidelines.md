@@ -71,7 +71,7 @@ To supersede or amend a decision, create a **new ADR**. **Both ADRs always point
 
 ## File format
 
-`!adrs decisions` in `architecture/workspace.dsl` imports `architecture/decisions/` into the Structurizr workspace, so ADRs render in renderizr's own architecture site. Structurizr's default importer expects **adr-tools format**; anything else fails to parse:
+`architecture/decisions/` holds ADRs in **adr-tools format**, which Structurizr's `!adrs` importer expects; anything else fails to parse:
 
 - File name: `NNNN-kebab-title.md` (zero-padded, sequential).
 - First line: `# N. Title`.

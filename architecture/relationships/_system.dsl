@@ -1,2 +1,0 @@
-# Renderizr
-!include renderizr.dsl

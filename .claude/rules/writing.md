@@ -5,7 +5,7 @@ paths:
 
 # Writing Markdown documentation
 
-How to write every Markdown file in this repo (ADRs, pages in `architecture/docs/` and `docs/`, the README, the glossary and these rules) and every issue, pull request and comment written for it. ADRs follow `adr-guidelines.md` on top of this. Issue and pull request bodies live outside the repo, so they may reference tickets freely; every other rule applies to them too.
+How to write every Markdown file in this repo (ADRs, the README, the glossary and these rules) and every issue, pull request and comment written for it. ADRs follow `adr-guidelines.md` on top of this. Issue and pull request bodies live outside the repo, so they may reference tickets freely; every other rule applies to them too.
 
 ## Style
 
