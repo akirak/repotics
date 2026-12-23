@@ -249,8 +249,7 @@ pub struct RecentProjects {
 impl RecentProjects {
     /// Loads the recent list from the app's data directory under `XDG_DATA_HOME`.
     pub fn open() -> Self {
-        let store_path =
-            dirs::data_dir().map(|dir| dir.join("renderizr").join("recent-projects.json"));
+        let store_path = data_dir().map(|dir| dir.join("renderizr").join("recent-projects.json"));
         Self::load_from(store_path)
     }
 
@@ -343,6 +342,18 @@ fn canonical_project(path: &Path) -> Option<PathBuf> {
     path.canonicalize().ok()
 }
 
+fn data_dir() -> Option<PathBuf> {
+    data_dir_from(env::var_os("XDG_DATA_HOME"), env::var_os("HOME"))
+}
+
+fn data_dir_from(xdg_data_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
+    if let Some(dir) = xdg_data_home.filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    home.filter(|value| !value.is_empty())
+        .map(|home| PathBuf::from(home).join(".local/share"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -408,6 +419,26 @@ mod tests {
         );
         assert!(resolve_explicit_workspace(root, Path::new("missing.json")).is_err());
         assert!(resolve_explicit_workspace(root, Path::new("notes.txt")).is_err());
+    }
+
+    #[test]
+    fn data_dir_prefers_xdg_data_home_then_home_fallback() {
+        assert_eq!(
+            data_dir_from(
+                Some(OsString::from("/tmp/xdg-data")),
+                Some(OsString::from("/home/akira"))
+            ),
+            Some(PathBuf::from("/tmp/xdg-data"))
+        );
+        assert_eq!(
+            data_dir_from(None, Some(OsString::from("/home/akira"))),
+            Some(PathBuf::from("/home/akira/.local/share"))
+        );
+        assert_eq!(
+            data_dir_from(Some(OsString::new()), Some(OsString::from("/home/akira"))),
+            Some(PathBuf::from("/home/akira/.local/share"))
+        );
+        assert_eq!(data_dir_from(None, None), None);
     }
 
     #[test]

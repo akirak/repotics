@@ -5681,7 +5681,6 @@ version = "3.6.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
- "dirs 7.0.0",
  "ely-gpui-component",
  "env_logger",
  "ferrum-flow",

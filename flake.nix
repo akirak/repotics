@@ -91,7 +91,10 @@
 
           devShells.default = craneLib.devShell {
             inputsFrom = [ config.packages.default ];
-            packages = [ pkgs.rust-analyzer-unwrapped ];
+            packages = [
+              pkgs.rust-analyzer-unwrapped
+              pkgs.structurizr-cli
+            ];
             RUST_SRC_PATH = "${
               pkgs.rust-bin.${rustChannel}.${rustVersion}.rust-src
             }/lib/rustlib/src/rust/library";
