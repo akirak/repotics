@@ -11,6 +11,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
 
 use crate::model::LoadedWorkspace;
 
@@ -335,8 +336,147 @@ impl RecentProjects {
     }
 }
 
+/// One workspace file the author loaded before, with the project it was opened under.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentWorkspace {
+    project: PathBuf,
+    workspace: PathBuf,
+}
+
+impl RecentWorkspace {
+    /// The project directory the workspace file was opened under.
+    pub fn project(&self) -> &Path {
+        &self.project
+    }
+
+    /// The workspace file.
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+}
+
+/// The per-user list of recently loaded workspace files.
+#[derive(Debug)]
+pub struct RecentWorkspaces {
+    store_path: Option<PathBuf>,
+    entries: Vec<RecentWorkspace>,
+}
+
+impl RecentWorkspaces {
+    /// Loads the recent list from the app's data directory under `XDG_DATA_HOME`.
+    pub fn open() -> Self {
+        let store_path =
+            data_dir().map(|dir| dir.join("renderizr").join("recent-workspace-files.json"));
+        Self::load_from(store_path)
+    }
+
+    fn load_from(store_path: Option<PathBuf>) -> Self {
+        let mut entries = Vec::new();
+        let mut rewrite = false;
+        if let Some(store_path) = &store_path
+            && let Ok(text) = fs::read_to_string(store_path)
+        {
+            match serde_json::from_str::<Vec<RecentWorkspace>>(&text) {
+                Ok(stored) => {
+                    for entry in stored {
+                        let Some(project) = canonical_project(&entry.project) else {
+                            rewrite = true;
+                            continue;
+                        };
+                        let Some(workspace) = canonical_workspace_file(&entry.workspace) else {
+                            rewrite = true;
+                            continue;
+                        };
+                        if entries
+                            .iter()
+                            .any(|existing: &RecentWorkspace| existing.workspace == workspace)
+                        {
+                            rewrite = true;
+                            continue;
+                        }
+                        if entries.len() == RECENT_LIMIT {
+                            rewrite = true;
+                            continue;
+                        }
+                        entries.push(RecentWorkspace { project, workspace });
+                    }
+                }
+                Err(_) => rewrite = true,
+            }
+        }
+        let recent = Self {
+            store_path,
+            entries,
+        };
+
+        if rewrite && let Err(error) = recent.save() {
+            log::warn!("Could not persist recent workspace files: {error:#}");
+        }
+        recent
+    }
+
+    /// The workspace files, newest first.
+    pub fn entries(&self) -> &[RecentWorkspace] {
+        &self.entries
+    }
+
+    /// Records a successfully loaded workspace file under its project, moving it to the top.
+    pub fn record(&mut self, project: &Path, workspace: &Path) -> Result<()> {
+        let project = canonical_project(project)
+            .ok_or_else(|| anyhow!("Project directory not found: {}", project.display()))?;
+        let workspace = canonical_workspace_file(workspace)
+            .ok_or_else(|| anyhow!("Workspace file not found: {}", workspace.display()))?;
+        self.entries.retain(|entry| entry.workspace != workspace);
+        self.entries
+            .insert(0, RecentWorkspace { project, workspace });
+        self.entries.truncate(RECENT_LIMIT);
+        self.save()
+    }
+
+    /// Removes a workspace file that no longer exists from the list.
+    pub fn remove(&mut self, workspace: &Path) {
+        let canonical = workspace.canonicalize().ok();
+        self.entries.retain(|entry| {
+            entry.workspace != workspace && Some(&entry.workspace) != canonical.as_ref()
+        });
+        if let Err(error) = self.save() {
+            log::warn!("Could not persist recent workspace files: {error:#}");
+        }
+    }
+
+    /// Removes every workspace file recorded under a project that no longer exists.
+    pub fn remove_project(&mut self, project: &Path) {
+        let canonical = project.canonicalize().ok();
+        self.entries
+            .retain(|entry| entry.project != project && Some(&entry.project) != canonical.as_ref());
+        if let Err(error) = self.save() {
+            log::warn!("Could not persist recent workspace files: {error:#}");
+        }
+    }
+
+    fn save(&self) -> Result<()> {
+        let Some(store_path) = &self.store_path else {
+            return Ok(());
+        };
+        if let Some(parent) = store_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Creating data directory {}", parent.display()))?;
+        }
+        let text = serde_json::to_string_pretty(&self.entries)?;
+        fs::write(store_path, format!("{text}\n"))
+            .with_context(|| format!("Writing recent workspace files {}", store_path.display()))
+    }
+}
+
 fn canonical_project(path: &Path) -> Option<PathBuf> {
     if !path.is_dir() {
+        return None;
+    }
+    path.canonicalize().ok()
+}
+
+fn canonical_workspace_file(path: &Path) -> Option<PathBuf> {
+    if !path.is_file() {
         return None;
     }
     path.canonicalize().ok()
@@ -480,6 +620,99 @@ mod tests {
         let saved: Vec<String> =
             serde_json::from_str(&fs::read_to_string(&store).unwrap()).unwrap();
         assert!(!saved.iter().any(|entry| entry.ends_with("project-3")));
+    }
+
+    #[test]
+    fn recent_workspace_files_dedupe_cap_update_and_prune() {
+        let temp = TempDir::new("renderizr-recent-workspaces").unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let store = root.join("data/recent-workspace-files.json");
+        let mut recent = RecentWorkspaces::load_from(Some(store.clone()));
+        assert!(recent.entries().is_empty());
+
+        let project = root.join("project");
+        let alternate = root.join("alternate");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&alternate).unwrap();
+        let mut files = Vec::new();
+        for index in 0..12 {
+            let file = project.join(format!("workspace-{index}.json"));
+            write(&file, "{}");
+            files.push(file.canonicalize().unwrap());
+            recent.record(&project, &file).unwrap();
+        }
+        assert_eq!(recent.entries().len(), RECENT_LIMIT);
+        assert_eq!(recent.entries()[0].workspace(), files[11].as_path());
+        assert_eq!(recent.entries()[0].project(), project.as_path());
+        assert!(
+            !recent
+                .entries()
+                .iter()
+                .any(|entry| entry.workspace() == files[0])
+        );
+        assert!(
+            !recent
+                .entries()
+                .iter()
+                .any(|entry| entry.workspace() == files[1])
+        );
+
+        recent.record(&alternate, &files[5]).unwrap();
+        assert_eq!(recent.entries().len(), RECENT_LIMIT);
+        assert_eq!(recent.entries()[0].workspace(), files[5].as_path());
+        assert_eq!(recent.entries()[0].project(), alternate.as_path());
+        assert_eq!(
+            recent
+                .entries()
+                .iter()
+                .filter(|entry| entry.workspace() == files[5])
+                .count(),
+            1
+        );
+
+        recent.remove_project(&alternate);
+        assert!(
+            !recent
+                .entries()
+                .iter()
+                .any(|entry| entry.project() == alternate.as_path())
+        );
+
+        recent.record(&project, &files[3]).unwrap();
+        recent.remove(&files[3]);
+        assert!(
+            !recent
+                .entries()
+                .iter()
+                .any(|entry| entry.workspace() == files[3].as_path())
+        );
+
+        fs::remove_file(&files[4]).unwrap();
+        let reloaded = RecentWorkspaces::load_from(Some(store.clone()));
+        assert!(
+            !reloaded
+                .entries()
+                .iter()
+                .any(|entry| entry.workspace() == files[4].as_path())
+        );
+        let saved: Vec<RecentWorkspace> =
+            serde_json::from_str(&fs::read_to_string(&store).unwrap()).unwrap();
+        assert!(!saved.iter().any(|entry| entry.workspace() == files[4]));
+
+        let gone = root.join("gone");
+        fs::create_dir_all(&gone).unwrap();
+        let gone_file = gone.join("workspace.json");
+        write(&gone_file, "{}");
+        recent.record(&gone, &gone_file).unwrap();
+        fs::remove_dir_all(&gone).unwrap();
+        let reloaded = RecentWorkspaces::load_from(Some(store));
+        assert!(!reloaded.entries().iter().any(|entry| {
+            entry.workspace()
+                == gone_file
+                    .canonicalize()
+                    .unwrap_or(gone_file.clone())
+                    .as_path()
+        }));
     }
 
     #[cfg(unix)]

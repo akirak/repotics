@@ -10,7 +10,7 @@ use ely_gpui_component::{
 use gpui::AppContext as _;
 use gpui_platform::application;
 
-use renderizr::app::{AppPage, RenderizrApp, StartupOptions, window_options};
+use renderizr::app::{AppPage, RenderizrApp, StartupOptions, bind_keys, window_options};
 
 const USAGE: &str = "\
 Renderizr — native GPUI viewer for Structurizr workspaces
@@ -57,6 +57,7 @@ fn main() -> Result<()> {
             cx.quit();
             return;
         }
+        bind_keys(cx);
         Theme::set_mode_now(if dark { Mode::Dark } else { Mode::Light }, cx);
         let options = window_options(cx);
         let opened = cx.open_window(options, |window, cx| {

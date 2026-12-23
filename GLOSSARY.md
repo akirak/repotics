@@ -10,9 +10,29 @@ _Avoid_: architecture file
 
 **Project**:
 A directory containing source code that holds zero or more **Workspace file**s. A project with no **Workspace file** is blank.
+_Avoid_: folder
 
 **Workspace file**:
 A file holding one **Workspace**, either a `workspace.json` JSON file or a Structurizr DSL file (`*.dsl`).
+
+**Menu bar**:
+The application's top-level menus: the operating system's application menu bar on macOS, and a bar at the top of the window on Linux. It holds the **File menu**.
+_Avoid_: main menu, application menu (that is the macOS menu named for the application)
+
+**File menu**:
+The **Menu bar**'s menu for project commands: *Open directory* and the **Recent menu**.
+
+**Recent menu**:
+The **File menu**'s submenu that lists **Recent project**s and **Recent workspace file**s in separate sections, projects first.
+_Avoid_: recent list, recent files menu
+
+**Recent project**:
+A **Project** the author opened before, listed newest first in the **Recent menu** and the wizard. Selecting it opens the project.
+_Avoid_: recent directory
+
+**Recent workspace file**:
+A **Workspace file** the author loaded before, paired with the **Project** directory it was opened under. Selecting it in the **Recent menu** opens that project and loads that workspace file.
+_Avoid_: recent workspace (that is the model), recent file
 
 **Workspace scope**:
 The kind of workspace Structurizr records in `configuration.scope`. A landscape scoped workspace maps the people and software systems of an enterprise and holds no containers, and no documentation or decisions of a software system. A software system scoped workspace details one software system. An unscoped workspace sets no scope. Renderizr renders a lone workspace of any scope, or a set: one landscape scoped workspace, where the reader lands, and the software system scoped workspaces it maps.

@@ -17,22 +17,48 @@ use ely_gpui_component::{
     forms::{Choice, Select},
     layout::ScrollArea,
     lists::ListItem,
+    menus::MenuBar,
     navigation::{Sections, TableOfContents},
     primitives::{Divider, IconName, Image as ElyImage, Severity},
     theme::{ActiveTheme, ControlSize, Mode, Radius, TextSize, Theme as ElyTheme},
 };
 use ferrum_flow::FlowCanvas;
 use gpui::{
-    AnyElement, App, AppContext as _, Bounds, Context, Entity, FontWeight, IntoElement, ObjectFit,
-    ParentElement, PathPromptOptions, Render, SharedString, Size, Styled, Subscription,
-    TitlebarOptions, Window, WindowBounds, WindowOptions, div, point, prelude::*, px, size,
+    Action, AnyElement, App, AppContext as _, Bounds, Context, Entity, FontWeight, IntoElement,
+    KeyBinding, Menu, MenuItem, ObjectFit, ParentElement, PathPromptOptions, Render, SharedString,
+    Size, Styled, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div,
+    point, prelude::*, px, size,
 };
 
 use crate::{
     diagram::{self, AlignKind, DistributeKind},
     model::{Decision, LoadedWorkspace, ResolvedView},
-    project::{self, RecentProjects, WorkspaceKind},
+    project::{self, RecentProjects, RecentWorkspaces, WorkspaceKind},
 };
+
+actions!(renderizr, [OpenDirectory]);
+
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = renderizr, no_json)]
+pub struct OpenRecentProject {
+    path: PathBuf,
+}
+
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = renderizr, no_json)]
+pub struct OpenRecentWorkspace {
+    project: PathBuf,
+    workspace: PathBuf,
+}
+
+/// Binds the application's menu accelerators.
+pub fn bind_keys(cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    const OPEN_DIRECTORY_KEY: &str = "cmd-o";
+    #[cfg(not(target_os = "macos"))]
+    const OPEN_DIRECTORY_KEY: &str = "ctrl-o";
+    cx.bind_keys([KeyBinding::new(OPEN_DIRECTORY_KEY, OpenDirectory, None)]);
+}
 
 /// The four reader pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,6 +112,7 @@ pub struct RenderizrApp {
     startup_error: Option<String>,
     load_error: Option<String>,
     recent_projects: RecentProjects,
+    recent_workspaces: RecentWorkspaces,
     page: AppPage,
     dark: bool,
     current_view: Option<String>,
@@ -134,6 +161,7 @@ impl RenderizrApp {
             startup_error: None,
             load_error: None,
             recent_projects: RecentProjects::open(),
+            recent_workspaces: RecentWorkspaces::open(),
             page: AppPage::Dashboard,
             dark,
             current_view: None,
@@ -162,6 +190,7 @@ impl RenderizrApp {
                 cx,
             );
         }
+        app.sync_menus(cx);
         app
     }
 
@@ -205,6 +234,7 @@ impl RenderizrApp {
         if let Err(error) = self.recent_projects.record(&project_dir) {
             log::warn!("Could not record recent project: {error:#}");
         }
+        self.sync_menus(cx);
         let explicit_path = match explicit {
             Some(given) => match project::resolve_explicit_workspace(&project_dir, &given) {
                 Ok(path) => Some(path),
@@ -287,6 +317,12 @@ impl RenderizrApp {
         self.page = AppPage::Dashboard;
         match project::load_workspace(&path) {
             Ok((workspace, kind)) => {
+                if let Some(project_dir) = self.project_dir.as_deref()
+                    && let Err(error) = self.recent_workspaces.record(project_dir, &path)
+                {
+                    log::warn!("Could not record recent workspace file: {error:#}");
+                }
+                self.sync_menus(cx);
                 self.workspace_is_dsl = kind == WorkspaceKind::Dsl;
                 let page = choose_initial_page(&workspace, requested_page);
                 let view_key = requested_view
@@ -323,6 +359,8 @@ impl RenderizrApp {
     fn open_recent_project(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         if !path.is_dir() {
             self.recent_projects.remove(&path);
+            self.recent_workspaces.remove_project(&path);
+            self.sync_menus(cx);
             self.notify(
                 format!("Project no longer exists: {}", path.display()),
                 Severity::Warning,
@@ -332,6 +370,51 @@ impl RenderizrApp {
             return;
         }
         self.open_project_from_wizard(path, window, cx);
+    }
+
+    fn open_recent_workspace(
+        &mut self,
+        project: PathBuf,
+        workspace: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !project.is_dir() {
+            self.recent_projects.remove(&project);
+            self.recent_workspaces.remove(&workspace);
+            self.sync_menus(cx);
+            self.notify(
+                format!("Project no longer exists: {}", project.display()),
+                Severity::Warning,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        if !workspace.is_file() {
+            self.recent_workspaces.remove(&workspace);
+            self.sync_menus(cx);
+            self.notify(
+                format!("Workspace file no longer exists: {}", workspace.display()),
+                Severity::Warning,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        let page = self.startup.page.take();
+        let view = self.startup.view.take();
+        let edit = std::mem::take(&mut self.startup.edit);
+        self.open_project(
+            project,
+            Some(workspace),
+            page,
+            view,
+            edit,
+            false,
+            window,
+            cx,
+        );
     }
 
     fn open_project_from_wizard(
@@ -346,12 +429,122 @@ impl RenderizrApp {
         self.open_project(path, None, page, view, edit, false, window, cx);
     }
 
-    fn choose_project_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_directory_action(
+        &mut self,
+        _: &OpenDirectory,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.choose_project_directory(window, cx);
+    }
+
+    fn open_recent_project_action(
+        &mut self,
+        action: &OpenRecentProject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refuse_unsaved_edits(cx) {
+            return;
+        }
+        self.open_recent_project(action.path.clone(), window, cx);
+    }
+
+    fn open_recent_workspace_action(
+        &mut self,
+        action: &OpenRecentWorkspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.refuse_unsaved_edits(cx) {
+            return;
+        }
+        self.open_recent_workspace(action.project.clone(), action.workspace.clone(), window, cx);
+    }
+
+    fn refuse_unsaved_edits(&self, cx: &mut Context<Self>) -> bool {
+        if self.edit_mode && self.dirty.load(Ordering::Relaxed) {
+            self.notify(
+                "Save or discard layout changes before opening another project.",
+                Severity::Warning,
+                cx,
+            );
+            cx.notify();
+            return true;
+        }
+        false
+    }
+
+    fn menus(&self) -> Vec<Menu> {
+        let mut recent_items = Vec::new();
+        for path in self.recent_projects.entries() {
+            recent_items.push(MenuItem::action(
+                path.to_string_lossy().into_owned(),
+                OpenRecentProject { path: path.clone() },
+            ));
+        }
+        let workspaces = self.recent_workspaces.entries();
+        if !workspaces.is_empty() {
+            if !recent_items.is_empty() {
+                recent_items.push(MenuItem::separator());
+            }
+            for entry in workspaces {
+                recent_items.push(MenuItem::action(
+                    entry.workspace().to_string_lossy().into_owned(),
+                    OpenRecentWorkspace {
+                        project: entry.project().to_path_buf(),
+                        workspace: entry.workspace().to_path_buf(),
+                    },
+                ));
+            }
+        }
+        let recent_empty = recent_items.is_empty();
+        let recent_menu = Menu::new("Recent")
+            .items(recent_items)
+            .disabled(recent_empty);
+        vec![Menu::new("File").items([
+            MenuItem::action("Open directory", OpenDirectory),
+            MenuItem::submenu(recent_menu),
+        ])]
+    }
+
+    fn sync_menus(&self, cx: &mut Context<Self>) {
+        cx.set_menus(self.menus());
+    }
+
+    #[cfg(target_os = "macos")]
+    fn menu_bar(&self, _cx: &mut Context<Self>) -> AnyElement {
+        div().into_any_element()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn menu_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(menus) = cx.get_menus() else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .px(px(6.0))
+            .py(px(2.0))
+            .border_b_1()
+            .border_color(theme.colors.border)
+            .bg(theme.colors.bg)
+            .child(MenuBar::new("menu-bar", menus))
+            .into_any_element()
+    }
+
+    fn choose_project_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_unsaved_edits(cx) {
+            return;
+        }
         let options = PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some(SharedString::from("Choose a project folder")),
+            prompt: Some(SharedString::from("Choose a project directory")),
         };
         let receiver = cx.prompt_for_paths(options);
         let view = cx.entity().downgrade();
@@ -361,11 +554,11 @@ impl RenderizrApp {
                     Ok(Ok(Some(mut paths))) => paths.pop(),
                     Ok(Ok(None)) => None,
                     Ok(Err(error)) => {
-                        log::error!("renderizr: folder picker failed: {error:#}");
+                        log::error!("renderizr: directory picker failed: {error:#}");
                         None
                     }
                     Err(_) => {
-                        log::error!("renderizr: folder picker closed without an answer");
+                        log::error!("renderizr: directory picker closed without an answer");
                         None
                     }
                 };
@@ -1783,15 +1976,17 @@ impl RenderizrApp {
                         div()
                             .text_size(theme.text_size(TextSize::Md))
                             .text_color(colors.fg_muted)
-                            .child("Open a project folder to browse its Structurizr workspaces."),
+                            .child(
+                                "Open a project directory to browse its Structurizr workspaces.",
+                            ),
                     )
                     .child(
-                        Button::new("open-project-folder", "Open folder")
+                        Button::new("open-project-directory", "Open directory")
                             .variant(ButtonVariant::Primary)
                             .size(ControlSize::Md)
                             .icon(IconName::FolderOpen)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.choose_project_folder(window, cx);
+                                this.choose_project_directory(window, cx);
                             })),
                     )
                     .child(recent_section),
@@ -1972,53 +2167,50 @@ fn image_view_page(
         .into_any_element()
 }
 
+impl RenderizrApp {
+    fn window_frame(&self, content: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme.colors.bg)
+            .text_color(theme.colors.fg)
+            .font_family(theme.font_family.clone())
+            .text_size(theme.text_size(TextSize::Base))
+            .on_action(cx.listener(Self::open_directory_action))
+            .on_action(cx.listener(Self::open_recent_project_action))
+            .on_action(cx.listener(Self::open_recent_workspace_action))
+            .child(self.menu_bar(cx))
+            .child(div().flex_1().min_h_0().child(content))
+            .child(ToastViewport::new("toasts", &self.toaster))
+            .into_any_element()
+    }
+}
+
 impl Render for RenderizrApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let colors = theme.colors.clone();
-        let font_family = theme.font_family.clone();
-        let base_size = theme.text_size(TextSize::Base);
-        if let Some(error) = &self.startup_error {
-            return div()
+        if let Some(error) = self.startup_error.clone() {
+            let content = div()
                 .size_full()
                 .flex()
-                .flex_col()
-                .bg(colors.bg)
-                .text_color(colors.fg)
-                .font_family(font_family)
-                .text_size(base_size)
+                .items_center()
+                .justify_center()
+                .p_8()
                 .child(
-                    div()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_8()
-                        .child(
-                            ErrorView::new(
-                                "project-load-error",
-                                IconName::TriangleAlert,
-                                "Could not open project",
-                            )
-                            .detail(error.clone()),
-                        ),
+                    ErrorView::new(
+                        "project-load-error",
+                        IconName::TriangleAlert,
+                        "Could not open project",
+                    )
+                    .detail(error),
                 )
-                .child(ToastViewport::new("toasts", &self.toaster))
                 .into_any_element();
+            return self.window_frame(content, cx);
         }
         if self.project_dir.is_none() {
             let body = self.wizard_page(cx);
-            return div()
-                .size_full()
-                .flex()
-                .flex_col()
-                .bg(colors.bg)
-                .text_color(colors.fg)
-                .font_family(font_family)
-                .text_size(base_size)
-                .child(body)
-                .child(ToastViewport::new("toasts", &self.toaster))
-                .into_any_element();
+            return self.window_frame(body, cx);
         }
         let body = if let Some(error) = &self.load_error {
             div()
@@ -2045,18 +2237,14 @@ impl Render for RenderizrApp {
             }
         };
 
-        div()
+        let content = div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(colors.bg)
-            .text_color(colors.fg)
-            .font_family(font_family)
-            .text_size(base_size)
             .child(self.header(cx))
             .child(div().flex_1().min_h_0().child(body))
-            .child(ToastViewport::new("toasts", &self.toaster))
-            .into_any_element()
+            .into_any_element();
+        self.window_frame(content, cx)
     }
 }
 
