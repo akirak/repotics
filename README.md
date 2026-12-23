@@ -1,4 +1,4 @@
-# <img src="architecture/docs/assets/logo.svg" alt="Renderizr" height="48">
+# Renderizr
 
 [![ci](https://img.shields.io/github/actions/workflow/status/FormulaMonks/renderizr/ci.yml?branch=main&label=ci&style=flat-square)](https://github.com/FormulaMonks/renderizr/actions/workflows/ci.yml) [![license](https://img.shields.io/github/license/FormulaMonks/renderizr?style=flat-square)](LICENSE)
 
