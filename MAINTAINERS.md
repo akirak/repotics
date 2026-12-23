@@ -31,7 +31,7 @@ The job, for anyone in the table above:
 - **Answer security reports** within the timelines in [SECURITY.md](SECURITY.md).
 - **Enforce the [Code of Conduct](CODE_OF_CONDUCT.md).**
 
-What a maintainer is _not_: an owner of the roadmap by fiat. We settle disagreements in the open, on the issue or the PR. A decision that changes something architectural belongs in `architecture/decisions` as an ADR — the directory is there, empty and waiting for its first one, and Renderizr renders its own workspace, so those decisions end up on the site the tool builds.
+What a maintainer is _not_: an owner of the roadmap by fiat. We settle disagreements in the open, on the issue or the PR. A decision that changes something architectural belongs in `docs/adr` as an ADR — the directory is there, empty and waiting for its first one, and Renderizr renders its own workspace, so those decisions end up on the site the tool builds.
 
 ## The rules maintainers hold themselves to
 

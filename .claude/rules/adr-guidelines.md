@@ -1,6 +1,6 @@
 ---
 paths:
-  - "architecture/decisions/**/*.md"
+  - "docs/adr/**/*.md"
 ---
 
 # ADR Guidelines
@@ -71,7 +71,7 @@ To supersede or amend a decision, create a **new ADR**. **Both ADRs always point
 
 ## File format
 
-`architecture/decisions/` holds ADRs in **adr-tools format**, which Structurizr's `!adrs` importer expects; anything else fails to parse:
+`docs/adr/` holds ADRs in **adr-tools format**, which Structurizr's `!adrs` importer expects; anything else fails to parse:
 
 - File name: `NNNN-kebab-title.md` (zero-padded, sequential).
 - First line: `# N. Title`.

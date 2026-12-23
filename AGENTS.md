@@ -2,4 +2,4 @@
 
 ## Domain docs
 
-Single-context: `GLOSSARY.md` at the root, ADRs in `architecture/decisions/`. See `.claude/rules/domain.md`.
+Single-context: `GLOSSARY.md` at the root, ADRs in `docs/adr/`. See `.claude/rules/domain.md`.
