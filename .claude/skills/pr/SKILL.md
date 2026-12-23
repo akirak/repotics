@@ -75,7 +75,7 @@ Write the steps as an ordered list, in the order the reviewer follows them: get 
 
 Say what should look the same as before, too. Leave out "run the tests" and "CI is green": CI already says that. When part of the change has nothing visible yet, say so plainly and say when it will show.
 
-When the change can affect what Renderizr draws, show it: render a versioned workspace in every mode it can affect (the default site, `--single-file`) and attach a screenshot of each under the step that shows it. A screenshot is proof a reviewer sees for themselves, so it replaces a checkbox that says you looked. When the change cannot affect a render (docs, tooling, tests), say so in one sentence and attach nothing.
+When the change can affect what Renderizr draws, show it: run the app against a versioned workspace and attach a screenshot of each affected surface under the step that shows it. A screenshot is proof a reviewer sees for themselves, so it replaces a checkbox that says you looked. When the change cannot affect a render (docs, tooling, tests), say so in one sentence and attach nothing.
 
 When the reviewer has more than one case to check (two engines, both color schemes, the dev server and a single-file build), give each case its own collapsed section[^collapsed] with its own ordered list. Open the first one with `open`, so the reviewer lands on a case without clicking:
 
@@ -88,25 +88,25 @@ When the reviewer has more than one case to check (two engines, both color schem
 1. Start the dev server on the fixture:
 
     ```bash
-    pnpm dev -- test/__fixtures__/edge-routing.json
+    cargo run -- architecture/workspace.json
     ```
 
-2. Open the URL Vite prints and go to the _Containers_ view.
+2. Open the _Containers_ view.
 3. Notice that the edges route around the boundary.
 
 </details>
 
 <details>
-<summary>Single-file build</summary>
+<summary>Edit mode</summary>
 
-1. Render the fixture with `--single-file`:
+1. Open the workspace in edit mode:
 
     ```bash
-    pnpm render test/__fixtures__/edge-routing.json --single-file
+    cargo run -- architecture/workspace.json --edit
     ```
 
-2. Open `structurizr-output/index.html` straight from disk.
-3. Notice the same routing as on the dev server.
+2. Move an element and save.
+3. Notice the layout is written back to the workspace.
 
 </details>
 ````

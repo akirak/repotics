@@ -1,36 +1,25 @@
-# Validates every pull request and every push to main; ADR 27 sets the Node
-# matrix.
+# Runs the Rust test suite and builds the desktop binary on every pull request
+# and every push to main.
 
 name: ci
 
 on:
   pull_request:
     branches: [main]
-    # `edited` re-runs `pr title` after a title edit. Skipping the other jobs on
-    # it would let a description edit turn a failing `ci` green.
     types: [opened, edited, reopened, synchronize]
   push:
     branches: [main]
 
-# Least privilege at the top; no job here escalates.
 permissions:
   contents: read
 
-# Supersede in-flight pull request runs, but let pushes to main finish: the
-# badge and the release read those.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-env:
-  BIG_BANK: test/__fixtures__/big-bank-plc.json
-
 jobs:
-  # The title becomes the squash commit that release-please reads, and no hook
-  # checks it, so lint it here with the repository's own commitlint config.
-  pr_title:
-    name: pr title
-    if: github.event_name == 'pull_request'
+  rust:
+    name: build + test
     runs-on: ubuntu-latest
     steps:
       - name: Check out
@@ -38,433 +27,25 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Node and pnpm from .mise.toml
-        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-        with:
-          install_args: node npm:pnpm
-
-      - name: Cache the pnpm store
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          cache: pnpm
-
-      - name: Install
-        run: pnpm install --frozen-lockfile
-
-      # A pull request title is attacker-controlled, so it reaches the shell
-      # through the environment, never through `${{ }}`.
-      - name: Lint the pull request title
-        env:
-          PR_TITLE: ${{ github.event.pull_request.title }}
+      - name: Install native libraries for GPUI
         run: |
-          set -uo pipefail
-          echo "Title: ${PR_TITLE}"
-          if printf '%s\n' "${PR_TITLE}" | pnpm exec commitlint --verbose; then
-            exit 0
-          fi
-          echo "::error title=Pull request title is not a conventional commit::This title becomes the squash-merge commit message and the changelog entry, so it has to parse. Use type(optional-scope): summary — e.g. 'fix(cli): reject a workspace path that is a directory'. Types: build, chore, ci, docs, feat, fix, perf, refactor, revert, style, test — and nothing else. Edit the title and this check re-runs on its own; see CONTRIBUTING.md, 'Commits'."
-          exit 1
-
-  static:
-    name: lint + typecheck
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Node and pnpm from .mise.toml
-        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-        with:
-          install_args: node npm:pnpm
-
-      - name: Cache the pnpm store
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          cache: pnpm
-
-      - name: Install
-        run: pnpm install --frozen-lockfile
-
-      - name: Lint
-        run: pnpm lint
-
-      - name: Typecheck
-        run: pnpm typecheck
-
-  test:
-    name: test (node ${{ matrix.node }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        node: ["22", "24", "26"]
-    env:
-      MISE_NODE_VERSION: ${{ matrix.node }}
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up mise
-        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-        with:
-          install: false
-          cache_key_prefix: mise-node-${{ matrix.node }}
-          cache_save_post: true
-
-      # mise.lock pins only the .mise.toml Node, so this install can't be --locked.
-      - name: Install Node ${{ matrix.node }} and the .mise.toml pnpm
-        run: |
-          mise install node npm:pnpm
-          mise bin-paths node npm:pnpm >> "$GITHUB_PATH"
-
-      - name: Cache the pnpm store
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          cache: pnpm
-
-      - name: Install
-        run: pnpm install --frozen-lockfile
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libx11-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xkb-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            pkg-config
 
       - name: Test
-        run: pnpm test
+        run: cargo test --locked
 
-  e2e:
-    name: e2e (node ${{ matrix.node }})
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        node: ["22", "24", "26"]
-    env:
-      MISE_NODE_VERSION: ${{ matrix.node }}
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up mise
-        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-        with:
-          install: false
-          cache_key_prefix: mise-node-${{ matrix.node }}
-          cache_save_post: true
-
-      # mise.lock pins only the .mise.toml Node, so this install can't be --locked.
-      - name: Install Node ${{ matrix.node }} and the .mise.toml pnpm
-        run: |
-          mise install node npm:pnpm
-          mise bin-paths node npm:pnpm >> "$GITHUB_PATH"
-
-      - name: Cache the pnpm store
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          cache: pnpm
-
-      - name: Install
-        run: pnpm install --frozen-lockfile
-
-      - name: Confirm the fixture is really on disk
-        run: test -s "$BIG_BANK"
-
-      - name: Render Big Bank plc (multi-file)
-        run: pnpm render "$BIG_BANK" --out dist-e2e
-
-      - name: Assert the multi-file output is a site
-        run: |
-          test -f dist-e2e/index.html
-          test -d dist-e2e/assets
-          test -f dist-e2e/favicon.png
-          ls dist-e2e/assets/index-*.js >/dev/null
-          ls dist-e2e/assets/style-*.css >/dev/null
-          grep -q '<div id="app"' dist-e2e/index.html
-          # The workspace really was baked in, not left to be fetched.
-          grep -q 'Big Bank plc' dist-e2e/assets/index-*.js
-
-      - name: Render Big Bank plc (--single-file)
-        run: pnpm render "$BIG_BANK" --single-file --out dist-single
-
-      - name: Assert the single-file output is one document
-        run: |
-          test "$(ls dist-single)" = "index.html"
-          # A real page, not a stub. The Big Bank render is ~1 MB.
-          test "$(wc -c < dist-single/index.html)" -gt 500000
-          grep -q 'Big Bank plc' dist-single/index.html
-          grep -q '<html' dist-single/index.html
-
-      - name: Render Big Bank plc (--artifact)
-        run: pnpm render "$BIG_BANK" --artifact --out dist-artifact
-
-      - name: Assert the --artifact output is a folder to publish
-        run: |
-          test -f dist-artifact/manifest.json
-          test -f dist-artifact/renderizr.js
-          grep -q 'Big Bank plc' dist-artifact/workspace.json
-          # The shell is a fragment: the artifact host supplies the document
-          # scaffolding, so the page carries none of its own.
-          grep -q '<title>' dist-artifact/index.html
-          if grep -q '<html' dist-artifact/index.html; then
-            echo "the --artifact index.html must not carry its own <html> element" >&2
-            exit 1
-          fi
-
-      # The core promise: the single-file build and the --artifact folder make no
-      # network requests. Only asset-bearing tags count; content links are fine.
-      - name: Assert no external asset references
-        run: |
-          cat > "${RUNNER_TEMP}/no-external-assets.mjs" <<'CHECK'
-          import { readFileSync } from "node:fs";
-
-          // Every way an HTML document can make the browser fetch something,
-          // matched only when the target is absolute (https:, http:, or
-          // protocol-relative //host). data: and relative URLs are fine.
-          const PATTERNS = [
-            ["script/img/media src", /<(?:script|img|iframe|embed|audio|video|track|source|input)\b[^>]*\bsrc\s*=\s*["']?(?:https?:)?\/\//gi],
-            ["srcset", /<(?:img|source)\b[^>]*\bsrcset\s*=\s*["'][^"']*(?:https?:)?\/\/[^"']/gi],
-            ["link href", /<link\b[^>]*\bhref\s*=\s*["']?(?:https?:)?\/\//gi],
-            ["object data", /<object\b[^>]*\bdata\s*=\s*["']?(?:https?:)?\/\//gi],
-            ["svg use href", /<use\b[^>]*\b(?:xlink:)?href\s*=\s*["']?(?:https?:)?\/\//gi],
-            ["css @import", /@import\s+(?:url\(\s*)?["']?(?:https?:)?\/\//gi],
-            ["css url()", /url\(\s*["']?(?:https?:)?\/\//gi],
-          ];
-
-          let failures = 0;
-          for (const file of process.argv.slice(2)) {
-            const html = readFileSync(file, "utf8");
-            for (const [label, pattern] of PATTERNS) {
-              for (const match of html.matchAll(pattern)) {
-                failures += 1;
-                const from = Math.max(0, match.index - 60);
-                const context = html.slice(from, match.index + 120).replace(/\s+/g, " ");
-                console.error(`${file}: external ${label}: ...${context}...`);
-              }
-            }
-            console.log(`${file}: scanned ${html.length} bytes`);
-          }
-
-          if (failures > 0) {
-            console.error(`FAIL: ${failures} external asset reference(s) in the single-file and --artifact builds`);
-            process.exit(1);
-          }
-          console.log("OK: no external asset references");
-          CHECK
-          node "${RUNNER_TEMP}/no-external-assets.mjs" \
-            dist-single/index.html \
-            dist-artifact/*
-
-      # Spec 15: every acceptance view drawn in headless Chrome and checked
-      # through its geometry report, including the 2 s time to data-ready.
-      - name: Acceptance harness (React Flow engine)
-        run: node --test test/acceptance.test.js
-
-      # ADR 32. Both sides fetch the fonts from Google Fonts, so this step needs
-      # the network.
-      - name: Export parity (renderizr export against the toolbar)
-        run: pnpm test:parity
-
-      - name: Upload the rendered example
-        if: matrix.node == '26'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: big-bank-plc-single-file
-          path: dist-single/index.html
-          retention-days: 7
-          if-no-files-found: error
-
-  # Structurizr's own tools, at the version .mise.toml pins, against what this
-  # repository commits (spec 19.3).
-  structurizr:
-    name: structurizr
-    runs-on: ubuntu-latest
-    env:
-      # The wrapper mise writes beside structurizr.war.
-      STRUCTURIZR_CLI: structurizr-cli
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Node and pnpm from .mise.toml
-        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-        with:
-          install_args: node npm:pnpm
-          cache_save_post: true
-
-      - name: Cache the pnpm store
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          cache: pnpm
-
-      - name: Install
-        run: pnpm install --frozen-lockfile
-
-      # Unlocked, so a Renovate bump to .mise.toml resolves the new WAR. The tests run
-      # outside the checkout, where mise's shims find no .mise.toml, so the folders go on the PATH.
-      - name: Install Structurizr's tools
-        run: |
-          mise install java http:structurizr
-          echo "$(mise where java)/bin" >> "$GITHUB_PATH"
-          mise where http:structurizr >> "$GITHUB_PATH"
-
-      # Edit mode's DSL pipeline against the real tools (spec 19.3).
-      - name: Run the DSL pipeline against the tools
-        run: pnpm test:structurizr
-
-      - name: Regenerate the acceptance fixture
-        run: pnpm fixtures:acceptance
-
-      - name: Check the committed acceptance fixture is up to date
-        run: |
-          if git diff --exit-code -- test/__fixtures__/acceptance; then
-            exit 0
-          fi
-          echo "::error title=Acceptance fixture out of date::pnpm fixtures:acceptance changed test/__fixtures__/acceptance. Run it with the Structurizr version .mise.toml pins (mise install puts it on the PATH) and commit the result."
-          exit 1
-
-      # GitHub Pages publishes the committed architecture/workspace.json, so it
-      # has to match workspace.dsl.
-      - name: Merge the architecture DSL into its workspace
-        run: pnpm architecture:merge
-
-      - name: Check the committed architecture workspace is up to date
-        run: |
-          if git diff --exit-code -- architecture; then
-            exit 0
-          fi
-          echo "::error title=Architecture workspace out of date::pnpm architecture:merge changed architecture/workspace.json. Run it with the Structurizr version .mise.toml pins (mise install puts it on the PATH), or save from renderizr edit on architecture/, and commit the result."
-          exit 1
-
-  # Every acceptance view on one page, for reviewing an engine change (ADR 11,
-  # spec 16). It stays outside `ci`, so it never blocks a merge.
-  contact_sheet:
-    name: contact sheet
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # The whole history, so the base branch is there to diff against.
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Check whether the pull request touches the engine
-        id: engine
-        run: |
-          if git diff --quiet "origin/${GITHUB_BASE_REF}...HEAD" -- src/engine src/model; then
-            echo "touched=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "touched=true" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Set up Node and pnpm from .mise.toml
-        if: steps.engine.outputs.touched == 'true'
-        uses: jdx/mise-action@409a78585f16b1cb5a75497118d8054c35839b01 # v5.6.2
-        with:
-          install_args: node npm:pnpm
-
-      - name: Cache the pnpm store
-        if: steps.engine.outputs.touched == 'true'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          cache: pnpm
-
-      - name: Install
-        if: steps.engine.outputs.touched == 'true'
-        run: pnpm install --frozen-lockfile
-
-      - name: Screenshot every acceptance view
-        if: steps.engine.outputs.touched == 'true'
-        run: node test/contact-sheet.js contact-sheet
-
-      - name: Upload the contact sheet
-        if: steps.engine.outputs.touched == 'true'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: contact-sheet
-          path: contact-sheet/index.html
-          retention-days: 14
-          if-no-files-found: error
-
-  # Proves the `engines.node` floor the way `npx github:FormulaMonks/renderizr`
-  # meets it: Node 22.13, npm, production dependencies only, no network.
-  consumer:
-    name: consumer (node 22.13, npm)
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up Node 22.13
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: "22.13"
-
-      - name: Install runtime dependencies only, with npm
-        run: npm install --omit=dev --no-audit --no-fund
-
-      - name: Render the fixture workspace
-        run: node scripts/build.js scripts/__fixtures__/workspace.json --out dist-consumer
-
-      - name: Assert it produced a site
-        run: |
-          test -f dist-consumer/index.html
-          test -d dist-consumer/assets
-          grep -q '<div id="app"' dist-consumer/index.html
-          grep -q 'Fixture Workspace' dist-consumer/assets/index-*.js
-
-      - name: Render it as a single file
-        run: node scripts/build.js scripts/__fixtures__/workspace.json --single-file --out dist-consumer-single
-
-      - name: Assert the single file reaches for nothing
-        run: |
-          test -f dist-consumer-single/index.html
-          test ! -d dist-consumer-single/assets
-          # Asset-bearing tags only. Ordinary content hyperlinks to
-          # structurizr.com and c4model.com are expected and are not a leak.
-          if grep -ohE '<(script|link|img|source|iframe|video|audio)[^>]*(src|href|srcset|poster)="https?://[^"]*"' \
-               dist-consumer-single/index.html; then
-            echo "::error title=Single-file output is not self-contained::The tags above reference a remote asset. --single-file must inline everything." >&2
-            exit 1
-          fi
-
-  # The one required check. A skipped or canceled matrix leg is not a pass, so
-  # test each result rather than trusting `needs` alone.
-  ci:
-    name: ci
-    if: always()
-    runs-on: ubuntu-latest
-    needs: [pr_title, static, test, e2e, consumer, structurizr]
-    steps:
-      - name: Check the results
-        env:
-          RESULTS: ${{ needs.static.result }} ${{ needs.test.result }} ${{ needs.e2e.result }} ${{ needs.consumer.result }} ${{ needs.structurizr.result }}
-          # `pr_title` may skip only on a push to main, where there is no title,
-          # and that case is matched exactly.
-          PR_TITLE_RESULT: ${{ needs.pr_title.result }}
-          EVENT: ${{ github.event_name }}
-        run: |
-          echo "static/test/e2e/consumer/structurizr: $RESULTS"
-          echo "pr title: $PR_TITLE_RESULT (event: $EVENT)"
-          failed=0
-          for result in $RESULTS; do
-            if [ "$result" != "success" ]; then
-              failed=1
-            fi
-          done
-          case "${EVENT}:${PR_TITLE_RESULT}" in
-            pull_request:success) ;;
-            push:skipped) ;;
-            *) failed=1 ;;
-          esac
-          if [ "$failed" -ne 0 ]; then
-            echo "A required job did not succeed." >&2
-            exit 1
-          fi
+      - name: Build
+        run: cargo build --locked

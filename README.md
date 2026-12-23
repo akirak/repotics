@@ -1,19 +1,8 @@
 # <img src="architecture/docs/assets/logo.svg" alt="Renderizr" height="48">
 
-[![ci](https://img.shields.io/github/actions/workflow/status/FormulaMonks/renderizr/ci.yml?branch=main&label=ci&style=flat-square)](https://github.com/FormulaMonks/renderizr/actions/workflows/ci.yml) [![node](https://img.shields.io/badge/node-%E2%89%A5%2022.13-informational?style=flat-square)](https://nodejs.org) [![license](https://img.shields.io/github/license/FormulaMonks/renderizr?style=flat-square)](LICENSE)
+[![ci](https://img.shields.io/github/actions/workflow/status/FormulaMonks/renderizr/ci.yml?branch=main&label=ci&style=flat-square)](https://github.com/FormulaMonks/renderizr/actions/workflows/ci.yml) [![license](https://img.shields.io/github/license/FormulaMonks/renderizr?style=flat-square)](LICENSE)
 
-Render a [Structurizr](https://structurizr.com/) workspace (its diagrams, documentation and architecture decisions) as a static site, a single self-contained HTML file you can host anywhere, or a folder to publish as a Claude artifact. You need Node 22.13 or newer and nothing else.
-
-```bash
-npx github:FormulaMonks/renderizr https://raw.githubusercontent.com/structurizr/structurizr/main/structurizr-export/src/test/resources/big-bank-plc.json
-```
-
-## Native GPUI app
-
-The native desktop reimplementation is a Rust [GPUI](https://gpui.rs/) application using
-[Ely](https://elygpui.com/) components and [FerrumFlow](https://github.com/tu6ge/ferrum-flow)
-for the diagram canvas. It opens a Structurizr `workspace.json`, draws its views, renders its
-documentation and decisions, and lets edit mode move a stored layout and save it back to the file.
+Renderizr is a native desktop application in Rust for [Structurizr](https://structurizr.com/) workspaces. It opens a `workspace.json`, draws its views on a GPUI canvas with [FerrumFlow](https://github.com/tu6ge/ferrum-flow), and renders the workspace's documentation and architecture decisions. Edit mode moves a stored layout and saves it back to the file.
 
 ```bash
 cargo run -- architecture/workspace.json
@@ -26,17 +15,14 @@ cargo run -- architecture/workspace.json --view Container-001 --edit
   <img alt="The Big Bank plc container view rendered by Renderizr: a list of views on the left, the diagram and its controls on the right." src="docs/screenshot-light.png">
 </picture>
 
-## Documentation
+## Development
 
-**[formulamonks.github.io/renderizr](https://formulamonks.github.io/renderizr/)** holds the whole documentation, rendered by Renderizr from its own workspace at each release:
+The crate builds with Cargo; a Nix flake pins the toolchain and the native libraries GPUI needs on Linux.
 
-- [Getting started](https://formulamonks.github.io/renderizr/#/?page=docs&section=01-getting-started): who it is for, requirements, your first render and what you get.
-- [Usage](https://formulamonks.github.io/renderizr/#/?page=docs&section=02-usage): every [option](https://formulamonks.github.io/renderizr/#/?page=docs&section=02-usage&subsection=options), [branding from the workspace](https://formulamonks.github.io/renderizr/#/?page=docs&section=02-usage&subsection=branding-from-the-workspace), the [single file](https://formulamonks.github.io/renderizr/#/?page=docs&section=02-usage&subsection=single-file), the [Claude artifact](https://formulamonks.github.io/renderizr/#/?page=docs&section=02-usage&subsection=claude-artifact), [export](https://formulamonks.github.io/renderizr/#/?page=docs&section=02-usage&subsection=export), [edit mode](https://formulamonks.github.io/renderizr/#/?page=docs&section=02-usage&subsection=edit-mode), [use from an AI agent](https://formulamonks.github.io/renderizr/#/?page=docs&section=02-usage&subsection=use-renderizr-from-an-ai-agent) and [how it compares with structurizr-site-generatr](https://formulamonks.github.io/renderizr/#/?page=docs&section=02-usage&subsection=renderizr-or-structurizr-site-generatr).
-- [Contributing](https://formulamonks.github.io/renderizr/#/?page=docs&section=03-contributing): from a clone to a merged pull request.
-- [Reference](https://formulamonks.github.io/renderizr/#/?page=docs&section=04-reference): local development, every pnpm script, Structurizr's tools for edit mode, the project layout and adding a test.
-- [Decisions](https://formulamonks.github.io/renderizr/#/?page=adrs): the architecture decision log.
-
-`npx github:FormulaMonks/renderizr --help` prints every flag as text.
+```bash
+cargo test
+cargo run -- architecture/workspace.json
+```
 
 ## Contributing
 
@@ -44,4 +30,4 @@ Bug reports, feature requests and pull requests are all welcome. [CONTRIBUTING.m
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Copyright (c) 2024-2026 Monks Tech Services. [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) lists the code every rendered page bundles, and [NOTICE](NOTICE) is the short form.
+MIT, see [LICENSE](LICENSE). Copyright (c) 2024-2026 Monks Tech Services. [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) lists the bundled components, and [NOTICE](NOTICE) is the short form.

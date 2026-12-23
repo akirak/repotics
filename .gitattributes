@@ -1,12 +1,8 @@
-# Biome formats and checks with LF, and every tracked file is LF today. Without
-# this, a Windows clone with core.autocrlf=true checks out CRLF and `pnpm lint`
-# fails on every file before the contributor has changed anything.
+# Every tracked file is LF today. Without this, a Windows clone with
+# core.autocrlf=true checks out CRLF.
 * text=auto eol=lf
 
-# Generated. Reviewing a 65KB lockfile line by line is not review.
-pnpm-lock.yaml linguist-generated -diff
-mise.lock linguist-generated -diff
-# Built by `pnpm themes:aws` from the AWS Architecture Icons.
+# Generated from the AWS Architecture Icons.
 themes/aws-2026-07-31.json linguist-generated -diff
 
 # Binary, so never line-ending-converted.
