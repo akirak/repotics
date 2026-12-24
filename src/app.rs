@@ -14,29 +14,35 @@ use ely_gpui_component::{
     data_display::{Badge, Tone},
     documents::{Diagram, MarkdownRenderer},
     feedback::{EmptyState, ErrorView, Toast, ToastViewport, Toaster},
-    forms::{Choice, Select},
+    forms::{Choice, Down, Enter, Input, InputEvent, Select, TextInput, Up},
     layout::ScrollArea,
     lists::ListItem,
     menus::MenuBar,
     navigation::{Sections, TableOfContents},
-    primitives::{Divider, IconName, Image as ElyImage, Severity},
-    theme::{ActiveTheme, ControlSize, Mode, Radius, TextSize, Theme as ElyTheme},
+    primitives::{Backdrop, Divider, FocusScope, Icon, IconName, Image as ElyImage, Severity},
+    theme::{
+        ActiveTheme, ControlSize, Elevation, IconSize, Mode, Radius, TextSize, Theme as ElyTheme,
+    },
+    typography::KbdCombo,
 };
 use ferrum_flow::FlowCanvas;
 use gpui::{
-    Action, AnyElement, App, AppContext as _, Bounds, Context, Entity, FontWeight, IntoElement,
-    KeyBinding, Menu, MenuItem, ObjectFit, ParentElement, PathPromptOptions, Render, SharedString,
-    Size, Styled, Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div,
-    point, prelude::*, px, size,
+    Action, AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle, FontWeight,
+    IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem, ObjectFit, ParentElement,
+    PathPromptOptions, Render, SharedString, Size, Styled, Subscription, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, actions, div, point, prelude::*, px, size,
 };
 
 use crate::{
+    command::{
+        ApplicationCommand, COMMAND_PALETTE_SHORTCUT, OPEN_DIRECTORY_SHORTCUT, filter_commands,
+    },
     diagram::{self, AlignKind, DistributeKind},
     model::{Decision, LoadedWorkspace, ResolvedView},
     project::{self, RecentProjects, RecentWorkspaces, WorkspaceKind},
 };
 
-actions!(renderizr, [OpenDirectory]);
+actions!(renderizr, [OpenDirectory, ToggleCommandPalette]);
 
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = renderizr, no_json)]
@@ -51,13 +57,12 @@ pub struct OpenRecentWorkspace {
     workspace: PathBuf,
 }
 
-/// Binds the application's menu accelerators.
+/// Binds the application's shortcuts.
 pub fn bind_keys(cx: &mut App) {
-    #[cfg(target_os = "macos")]
-    const OPEN_DIRECTORY_KEY: &str = "cmd-o";
-    #[cfg(not(target_os = "macos"))]
-    const OPEN_DIRECTORY_KEY: &str = "ctrl-o";
-    cx.bind_keys([KeyBinding::new(OPEN_DIRECTORY_KEY, OpenDirectory, None)]);
+    cx.bind_keys([
+        KeyBinding::new(OPEN_DIRECTORY_SHORTCUT, OpenDirectory, None),
+        KeyBinding::new(COMMAND_PALETTE_SHORTCUT, ToggleCommandPalette, None),
+    ]);
 }
 
 /// The four reader pages.
@@ -127,6 +132,14 @@ pub struct RenderizrApp {
     doc_scroll: gpui::ScrollHandle,
     doc_sections: Entity<Sections>,
     decision_scroll: gpui::ScrollHandle,
+    root_focus: FocusHandle,
+    palette_open: bool,
+    palette_input: Entity<TextInput>,
+    palette_focus: FocusHandle,
+    palette_previous_focus: Option<FocusHandle>,
+    palette_selected: usize,
+    palette_scroll: gpui::ScrollHandle,
+    _palette_input_subscription: Subscription,
     toaster: Entity<Toaster>,
 }
 
@@ -136,6 +149,23 @@ impl RenderizrApp {
         let toaster = cx.new(|_| Toaster::default());
         let doc_scroll = gpui::ScrollHandle::new();
         let doc_sections = cx.new(|_| Sections::new(doc_scroll.clone()));
+        let palette_input = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .placeholder("Type a command")
+                .label("Search commands")
+        });
+        let palette_input_subscription = cx.subscribe(
+            &palette_input,
+            |this: &mut RenderizrApp, _, event: &InputEvent, cx| {
+                if *event == InputEvent::Changed {
+                    this.palette_selected = 0;
+                    this.palette_scroll.set_offset(point(px(0.0), px(0.0)));
+                    cx.notify();
+                }
+            },
+        );
+        let palette_focus = cx.focus_handle();
+        let root_focus = cx.focus_handle();
         let dark = options.dark || cx.theme().is_dark();
         let startup = if options.project.is_none() {
             StartupOptions {
@@ -176,8 +206,17 @@ impl RenderizrApp {
             doc_scroll,
             doc_sections,
             decision_scroll: gpui::ScrollHandle::new(),
+            root_focus,
+            palette_open: false,
+            palette_input,
+            palette_focus,
+            palette_previous_focus: None,
+            palette_selected: 0,
+            palette_scroll: gpui::ScrollHandle::new(),
+            _palette_input_subscription: palette_input_subscription,
             toaster,
         };
+        window.focus(&app.root_focus, cx);
         if let Some(project_dir) = options.project {
             app.open_project(
                 project_dir,
@@ -435,7 +474,10 @@ impl RenderizrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.choose_project_directory(window, cx);
+        if self.palette_open {
+            self.close_command_palette(window, cx);
+        }
+        self.run_application_command(ApplicationCommand::OpenDirectory, window, cx);
     }
 
     fn open_recent_project_action(
@@ -444,6 +486,9 @@ impl RenderizrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.palette_open {
+            self.close_command_palette(window, cx);
+        }
         if self.refuse_unsaved_edits(cx) {
             return;
         }
@@ -456,10 +501,105 @@ impl RenderizrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.palette_open {
+            self.close_command_palette(window, cx);
+        }
         if self.refuse_unsaved_edits(cx) {
             return;
         }
         self.open_recent_workspace(action.project.clone(), action.workspace.clone(), window, cx);
+    }
+
+    fn is_application_command_available(&self, command: ApplicationCommand) -> bool {
+        match command {
+            ApplicationCommand::OpenDirectory | ApplicationCommand::ToggleTheme => true,
+            ApplicationCommand::Dashboard => {
+                self.project_dir.is_some() && self.page != AppPage::Dashboard
+            }
+            ApplicationCommand::Diagrams => {
+                self.workspace.is_some() && self.page != AppPage::Diagrams
+            }
+            ApplicationCommand::Documentation => {
+                self.page != AppPage::Documentation
+                    && self
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|workspace| !workspace.sections.is_empty())
+            }
+            ApplicationCommand::Decisions => {
+                self.page != AppPage::Decisions
+                    && self
+                        .workspace
+                        .as_ref()
+                        .is_some_and(|workspace| !workspace.decisions.is_empty())
+            }
+            ApplicationCommand::EditLayout => {
+                self.page == AppPage::Diagrams
+                    && !self.edit_mode
+                    && !self.workspace_is_dsl
+                    && self
+                        .resolved_view
+                        .as_ref()
+                        .is_some_and(|view| view.editable)
+            }
+            ApplicationCommand::SaveLayout | ApplicationCommand::DiscardChanges => {
+                self.edit_mode && self.dirty.load(Ordering::Relaxed)
+            }
+            ApplicationCommand::DoneEditing
+            | ApplicationCommand::CalculateLayout
+            | ApplicationCommand::AlignBottom
+            | ApplicationCommand::AlignHorizontalCenters
+            | ApplicationCommand::AlignLeft
+            | ApplicationCommand::AlignRight
+            | ApplicationCommand::AlignTop
+            | ApplicationCommand::AlignVerticalCenters
+            | ApplicationCommand::DistributeHorizontally
+            | ApplicationCommand::DistributeVertically
+            | ApplicationCommand::Undo
+            | ApplicationCommand::Redo => self.edit_mode,
+        }
+    }
+
+    fn run_application_command(
+        &mut self,
+        command: ApplicationCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            ApplicationCommand::AlignBottom => self.align_selected(AlignKind::Bottom, cx),
+            ApplicationCommand::AlignHorizontalCenters => {
+                self.align_selected(AlignKind::CenterHorizontal, cx)
+            }
+            ApplicationCommand::AlignLeft => self.align_selected(AlignKind::Left, cx),
+            ApplicationCommand::AlignRight => self.align_selected(AlignKind::Right, cx),
+            ApplicationCommand::AlignTop => self.align_selected(AlignKind::Top, cx),
+            ApplicationCommand::AlignVerticalCenters => {
+                self.align_selected(AlignKind::CenterVertical, cx)
+            }
+            ApplicationCommand::CalculateLayout => self.calculate_layout(cx),
+            ApplicationCommand::Dashboard => self.select_page(AppPage::Dashboard, window, cx),
+            ApplicationCommand::Decisions => self.select_page(AppPage::Decisions, window, cx),
+            ApplicationCommand::Diagrams => self.select_page(AppPage::Diagrams, window, cx),
+            ApplicationCommand::DiscardChanges => self.discard_edits(window, cx),
+            ApplicationCommand::DistributeHorizontally => {
+                self.distribute_selected(DistributeKind::Horizontal, cx)
+            }
+            ApplicationCommand::DistributeVertically => {
+                self.distribute_selected(DistributeKind::Vertical, cx)
+            }
+            ApplicationCommand::Documentation => {
+                self.select_page(AppPage::Documentation, window, cx)
+            }
+            ApplicationCommand::DoneEditing | ApplicationCommand::EditLayout => {
+                self.toggle_edit_mode(window, cx)
+            }
+            ApplicationCommand::OpenDirectory => self.choose_project_directory(window, cx),
+            ApplicationCommand::Redo => self.redo(cx),
+            ApplicationCommand::SaveLayout => self.save_layout(cx),
+            ApplicationCommand::ToggleTheme => self.toggle_theme(window, cx),
+            ApplicationCommand::Undo => self.undo(cx),
+        }
     }
 
     fn refuse_unsaved_edits(&self, cx: &mut Context<Self>) -> bool {
@@ -503,13 +643,225 @@ impl RenderizrApp {
             .items(recent_items)
             .disabled(recent_empty);
         vec![Menu::new("File").items([
-            MenuItem::action("Open directory", OpenDirectory),
+            MenuItem::action(ApplicationCommand::OpenDirectory.title(), OpenDirectory),
             MenuItem::submenu(recent_menu),
         ])]
     }
 
     fn sync_menus(&self, cx: &mut Context<Self>) {
         cx.set_menus(self.menus());
+    }
+
+    fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_open {
+            return;
+        }
+        self.palette_previous_focus = window.focused(cx);
+        self.palette_selected = 0;
+        self.palette_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.palette_input
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.palette_open = true;
+        cx.notify();
+        let focus = self.palette_input.read(cx).focus().clone();
+        window.focus(&focus, cx);
+    }
+
+    fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.palette_open {
+            return;
+        }
+        self.palette_open = false;
+        self.palette_selected = 0;
+        match self.palette_previous_focus.take() {
+            Some(previous) => window.focus(&previous, cx),
+            None => window.blur(cx),
+        }
+        cx.notify();
+    }
+
+    fn toggle_command_palette_action(
+        &mut self,
+        _: &ToggleCommandPalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.palette_open {
+            self.close_command_palette(window, cx);
+        } else {
+            self.open_command_palette(window, cx);
+        }
+    }
+
+    fn palette_commands(&self, query: &str) -> Vec<ApplicationCommand> {
+        filter_commands(
+            ApplicationCommand::ALL
+                .into_iter()
+                .filter(|command| self.is_application_command_available(*command)),
+            query,
+        )
+    }
+
+    fn move_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let query = self.palette_input.read(cx).text().trim().to_owned();
+        let count = self.palette_commands(&query).len();
+        if count == 0 {
+            return;
+        }
+        let current = self.palette_selected.min(count - 1) as isize;
+        let next = (current + delta).rem_euclid(count as isize) as usize;
+        if next != self.palette_selected {
+            self.palette_selected = next;
+            self.palette_scroll.scroll_to_item(next);
+            cx.notify();
+        }
+    }
+
+    fn palette_up_action(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.move_palette_selection(-1, cx);
+    }
+
+    fn palette_down_action(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.move_palette_selection(1, cx);
+    }
+
+    fn palette_enter_action(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.invoke_selected_palette_command(window, cx);
+    }
+
+    fn palette_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+            cx.stop_propagation();
+            self.close_command_palette(window, cx);
+        }
+    }
+
+    fn invoke_selected_palette_command(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.palette_input.read(cx).text().trim().to_owned();
+        let command = self
+            .palette_commands(&query)
+            .get(self.palette_selected)
+            .copied();
+        if let Some(command) = command {
+            self.invoke_application_command_from_palette(command, window, cx);
+        }
+    }
+
+    fn invoke_application_command_from_palette(
+        &mut self,
+        command: ApplicationCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.palette_open {
+            return;
+        }
+        self.close_command_palette(window, cx);
+        if self.is_application_command_available(command) {
+            self.run_application_command(command, window, cx);
+        }
+    }
+
+    fn command_palette_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let query = self.palette_input.read(cx).text().trim().to_owned();
+        let commands = self.palette_commands(&query);
+        let selected = self.palette_selected.min(commands.len().saturating_sub(1));
+        let view = cx.entity().downgrade();
+        let rows: Vec<AnyElement> = commands
+            .iter()
+            .enumerate()
+            .map(|(index, command)| {
+                let command = *command;
+                let mut row = ListItem::new(("command-palette-row", index), command.title())
+                    .selected(index == selected)
+                    .on_click({
+                        let view = view.clone();
+                        move |_, window, cx| {
+                            view.update(cx, |this, cx| {
+                                this.invoke_application_command_from_palette(command, window, cx);
+                            })
+                            .ok();
+                        }
+                    });
+                if let Some(shortcut) = command.shortcut() {
+                    row = row.trailing(KbdCombo::new(shortcut));
+                }
+                div().px_1().child(row).into_any_element()
+            })
+            .collect();
+
+        let list = if commands.is_empty() {
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .text_color(colors.fg_subtle)
+                .child("No matching commands")
+                .into_any_element()
+        } else {
+            ScrollArea::new("command-palette-list")
+                .vertical()
+                .track_scroll(&self.palette_scroll)
+                .flex_1()
+                .min_h_0()
+                .children(rows)
+                .into_any_element()
+        };
+
+        let search = div()
+            .flex_none()
+            .p_3()
+            .border_b_1()
+            .border_color(colors.border)
+            .child(
+                Input::new(&self.palette_input)
+                    .size(ControlSize::Md)
+                    .clearable()
+                    .prefix(
+                        Icon::new(IconName::Search)
+                            .size(IconSize::Sm)
+                            .color(colors.fg_subtle),
+                    ),
+            );
+
+        let card = div()
+            .id("command-palette")
+            .flex()
+            .flex_col()
+            .w(theme.palette_size().width)
+            .h(theme.palette_size().height)
+            .rounded(theme.radius(Radius::Xl))
+            .bg(colors.overlay)
+            .border_1()
+            .border_color(colors.border)
+            .shadow(theme.elevation(Elevation::Modal))
+            .text_size(theme.text_size(TextSize::Sm))
+            .text_color(colors.fg)
+            .capture_action(cx.listener(Self::palette_up_action))
+            .capture_action(cx.listener(Self::palette_down_action))
+            .capture_action(cx.listener(Self::palette_enter_action))
+            .capture_key_down(cx.listener(Self::palette_key_down))
+            .child(search)
+            .child(list);
+
+        let dismiss = view;
+        Backdrop::new("command-palette-scrim")
+            .on_dismiss(move |window, cx| {
+                let _ = dismiss.update(cx, |this, cx| this.close_command_palette(window, cx));
+            })
+            .child(FocusScope::new(&self.palette_focus).trap().child(card))
+            .into_any_element()
     }
 
     #[cfg(target_os = "macos")]
@@ -938,23 +1290,31 @@ impl RenderizrApp {
 
         let mut segments = SegmentedControl::new("page-nav", self.page.slug()).segment(
             "dashboard",
-            "Dashboard",
+            ApplicationCommand::Dashboard.title(),
             None,
         );
         if self.workspace.is_some() {
-            segments = segments.segment("diagrams", "Diagrams", None);
+            segments = segments.segment("diagrams", ApplicationCommand::Diagrams.title(), None);
             if has_docs {
-                segments = segments.segment("docs", "Documentation", None);
+                segments =
+                    segments.segment("docs", ApplicationCommand::Documentation.title(), None);
             }
             if has_decisions {
-                segments = segments.segment("adrs", "Decisions", None);
+                segments = segments.segment("adrs", ApplicationCommand::Decisions.title(), None);
             }
         }
         let segments = segments.size(ControlSize::Sm).on_change(cx.listener(
             |this, value: &SharedString, window, cx| {
-                if let Some(page) = AppPage::from_slug(value) {
-                    this.select_page(page, window, cx);
-                }
+                let Some(page) = AppPage::from_slug(value) else {
+                    return;
+                };
+                let command = match page {
+                    AppPage::Dashboard => ApplicationCommand::Dashboard,
+                    AppPage::Diagrams => ApplicationCommand::Diagrams,
+                    AppPage::Documentation => ApplicationCommand::Documentation,
+                    AppPage::Decisions => ApplicationCommand::Decisions,
+                };
+                this.run_application_command(command, window, cx);
             },
         ));
 
@@ -963,11 +1323,12 @@ impl RenderizrApp {
         } else {
             IconName::Sun
         };
-        let theme_tip = if self.dark {
-            "Page theme: dark. Switch to light"
-        } else {
-            "Page theme: light. Switch to dark"
-        };
+        let theme_tip = format!(
+            "{} · Page theme: {}. Switch to {}",
+            ApplicationCommand::ToggleTheme.title(),
+            if self.dark { "dark" } else { "light" },
+            if self.dark { "light" } else { "dark" }
+        );
 
         let left = div().flex().items_center().gap_4().min_w_0().child(
             div()
@@ -1039,7 +1400,11 @@ impl RenderizrApp {
                             .size(ControlSize::Sm)
                             .tooltip(theme_tip)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_theme(window, cx);
+                                this.run_application_command(
+                                    ApplicationCommand::ToggleTheme,
+                                    window,
+                                    cx,
+                                );
                             })),
                     ),
             )
@@ -1154,12 +1519,16 @@ impl RenderizrApp {
             .flex_none()
             .when(!edit_mode && editable, |actions| {
                 actions.child(
-                    Button::new("edit-layout", "Edit layout")
+                    Button::new("edit-layout", ApplicationCommand::EditLayout.title())
                         .variant(ButtonVariant::Secondary)
                         .size(ControlSize::Sm)
                         .icon(IconName::Pencil)
                         .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_edit_mode(window, cx);
+                            this.run_application_command(
+                                ApplicationCommand::EditLayout,
+                                window,
+                                cx,
+                            );
                         })),
                 )
             })
@@ -1176,30 +1545,42 @@ impl RenderizrApp {
             .when(edit_mode, |actions| {
                 actions
                     .child(
-                        Button::new("save-layout", "Save layout")
+                        Button::new("save-layout", ApplicationCommand::SaveLayout.title())
                             .variant(ButtonVariant::Primary)
                             .size(ControlSize::Sm)
                             .icon(IconName::Save)
                             .disabled(!dirty)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.save_layout(cx);
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.run_application_command(
+                                    ApplicationCommand::SaveLayout,
+                                    window,
+                                    cx,
+                                );
                             })),
                     )
                     .child(
-                        Button::new("done-editing", "Done")
+                        Button::new("done-editing", ApplicationCommand::DoneEditing.title())
                             .variant(ButtonVariant::Secondary)
                             .size(ControlSize::Sm)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_edit_mode(window, cx);
+                                this.run_application_command(
+                                    ApplicationCommand::DoneEditing,
+                                    window,
+                                    cx,
+                                );
                             })),
                     )
                     .child(
-                        Button::new("discard-layout", "Discard")
+                        Button::new("discard-layout", ApplicationCommand::DiscardChanges.title())
                             .variant(ButtonVariant::Ghost)
                             .size(ControlSize::Sm)
                             .disabled(!dirty)
                             .on_click(cx.listener(|this, _, window, cx| {
-                                this.discard_edits(window, cx);
+                                this.run_application_command(
+                                    ApplicationCommand::DiscardChanges,
+                                    window,
+                                    cx,
+                                );
                             })),
                     )
             });
@@ -1249,10 +1630,13 @@ impl RenderizrApp {
 
     fn edit_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
         let colors = cx.theme().colors.clone();
-        let button = |id: &'static str, label: &'static str| {
-            Button::new(id, label)
+        let button = |cx: &mut Context<Self>, id: &'static str, command: ApplicationCommand| {
+            Button::new(id, command.title())
                 .variant(ButtonVariant::Ghost)
                 .size(ControlSize::Sm)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.run_application_command(command, window, cx);
+                }))
         };
         div()
             .flex_none()
@@ -1265,65 +1649,39 @@ impl RenderizrApp {
             .border_b_1()
             .border_color(colors.border)
             .bg(colors.surface)
-            .child(
-                button("align-left", "Align left").on_click(cx.listener(|this, _, _, cx| {
-                    this.align_selected(AlignKind::Left, cx);
-                })),
-            )
-            .child(
-                button("align-h-center", "Centers ↔").on_click(cx.listener(|this, _, _, cx| {
-                    this.align_selected(AlignKind::CenterHorizontal, cx);
-                })),
-            )
-            .child(
-                button("align-right", "Align right").on_click(cx.listener(|this, _, _, cx| {
-                    this.align_selected(AlignKind::Right, cx);
-                })),
-            )
-            .child(
-                button("align-top", "Align top").on_click(cx.listener(|this, _, _, cx| {
-                    this.align_selected(AlignKind::Top, cx);
-                })),
-            )
-            .child(
-                button("align-v-center", "Centers ↕").on_click(cx.listener(|this, _, _, cx| {
-                    this.align_selected(AlignKind::CenterVertical, cx);
-                })),
-            )
-            .child(button("align-bottom", "Align bottom").on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.align_selected(AlignKind::Bottom, cx);
-                },
-            )))
+            .child(button(cx, "align-left", ApplicationCommand::AlignLeft))
+            .child(button(
+                cx,
+                "align-h-center",
+                ApplicationCommand::AlignHorizontalCenters,
+            ))
+            .child(button(cx, "align-right", ApplicationCommand::AlignRight))
+            .child(button(cx, "align-top", ApplicationCommand::AlignTop))
+            .child(button(
+                cx,
+                "align-v-center",
+                ApplicationCommand::AlignVerticalCenters,
+            ))
+            .child(button(cx, "align-bottom", ApplicationCommand::AlignBottom))
             .child(div().h(px(18.0)).child(Divider::vertical()))
-            .child(button("distribute-h", "Distribute ↔").on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.distribute_selected(DistributeKind::Horizontal, cx);
-                },
-            )))
-            .child(button("distribute-v", "Distribute ↕").on_click(cx.listener(
-                |this, _, _, cx| {
-                    this.distribute_selected(DistributeKind::Vertical, cx);
-                },
-            )))
+            .child(button(
+                cx,
+                "distribute-h",
+                ApplicationCommand::DistributeHorizontally,
+            ))
+            .child(button(
+                cx,
+                "distribute-v",
+                ApplicationCommand::DistributeVertically,
+            ))
             .child(div().h(px(18.0)).child(Divider::vertical()))
-            .child(
-                button("calculate-layout", "Calculate layout").on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.calculate_layout(cx);
-                    },
-                )),
-            )
-            .child(
-                button("undo-layout", "Undo").on_click(cx.listener(|this, _, _, cx| {
-                    this.undo(cx);
-                })),
-            )
-            .child(
-                button("redo-layout", "Redo").on_click(cx.listener(|this, _, _, cx| {
-                    this.redo(cx);
-                })),
-            )
+            .child(button(
+                cx,
+                "calculate-layout",
+                ApplicationCommand::CalculateLayout,
+            ))
+            .child(button(cx, "undo-layout", ApplicationCommand::Undo))
+            .child(button(cx, "redo-layout", ApplicationCommand::Redo))
             .into_any_element()
     }
 
@@ -1981,13 +2339,20 @@ impl RenderizrApp {
                             ),
                     )
                     .child(
-                        Button::new("open-project-directory", "Open directory")
-                            .variant(ButtonVariant::Primary)
-                            .size(ControlSize::Md)
-                            .icon(IconName::FolderOpen)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.choose_project_directory(window, cx);
-                            })),
+                        Button::new(
+                            "open-project-directory",
+                            ApplicationCommand::OpenDirectory.title(),
+                        )
+                        .variant(ButtonVariant::Primary)
+                        .size(ControlSize::Md)
+                        .icon(IconName::FolderOpen)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.run_application_command(
+                                ApplicationCommand::OpenDirectory,
+                                window,
+                                cx,
+                            );
+                        })),
                     )
                     .child(recent_section),
             )
@@ -2171,6 +2536,7 @@ impl RenderizrApp {
     fn window_frame(&self, content: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         div()
+            .id("renderizr-root")
             .size_full()
             .flex()
             .flex_col()
@@ -2178,11 +2544,16 @@ impl RenderizrApp {
             .text_color(theme.colors.fg)
             .font_family(theme.font_family.clone())
             .text_size(theme.text_size(TextSize::Base))
+            .track_focus(&self.root_focus)
             .on_action(cx.listener(Self::open_directory_action))
             .on_action(cx.listener(Self::open_recent_project_action))
             .on_action(cx.listener(Self::open_recent_workspace_action))
+            .on_action(cx.listener(Self::toggle_command_palette_action))
             .child(self.menu_bar(cx))
             .child(div().flex_1().min_h_0().child(content))
+            .when(self.palette_open, |frame| {
+                frame.child(self.command_palette_overlay(cx))
+            })
             .child(ToastViewport::new("toasts", &self.toaster))
             .into_any_element()
     }

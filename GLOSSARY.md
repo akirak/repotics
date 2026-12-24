@@ -19,6 +19,18 @@ A file holding one **Workspace**, either a `workspace.json` JSON file or a Struc
 The per-user choices Renderizr reads at startup from a TOML file under XDG config home, such as the page theme. Every **Project** shares them.
 _Avoid_: preferences, user configuration (a **Workspace** carries its own `configuration` object)
 
+**Application command**:
+A user-invokable operation Renderizr offers under one stable title, with an optional **Shortcut** and rules for when the operation is available.
+_Avoid_: action, menu item (that is one place an application command appears)
+
+**Command palette**:
+The surface that lists available **Application command**s filtered by title, shows each command's **Shortcut** when it has one, and invokes the selected command.
+_Avoid_: command completion interface, completion menu, command menu
+
+**Shortcut**:
+The key combination bound to an **Application command**.
+_Avoid_: accelerator, keybinding, hotkey
+
 **Menu bar**:
 The application's top-level menus: the operating system's application menu bar on macOS, and a bar at the top of the window on Linux. It holds the **File menu**.
 _Avoid_: main menu, application menu (that is the macOS menu named for the application)
