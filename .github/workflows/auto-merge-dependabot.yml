@@ -1,0 +1,54 @@
+name: Auto-merge PR
+
+on:
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: merge
+
+jobs:
+  merge:
+    if: |
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.fork == false
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    permissions:
+      pull-requests: read
+
+    steps:
+      - name: Dependabot metadata
+        id: dependabot-metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ github.token }}
+
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        if: |
+          steps.dependabot-metadata.outputs.update-type == 'version-update:semver-patch'
+          || steps.dependabot-metadata.outputs.update-type == 'version-update:semver-minor'
+        id: generate-token
+        with:
+          # Dependabot pull requests can only read Dependabot secrets, not
+          # Actions secrets, so both values belong under Dependabot secrets.
+          client-id: ${{ secrets.CREATE_PR_APP_ID }}
+          private-key: ${{ secrets.CREATE_PR_APP_PRIVATE_KEY }}
+          # Workflow updates touch .github/workflows, which needs this permission
+          # on the GitHub App installation as well.
+          permission-contents: write
+          permission-pull-requests: write
+          permission-workflows: write
+
+      - name: Merge
+        if: |
+          steps.dependabot-metadata.outputs.update-type == 'version-update:semver-patch'
+          || steps.dependabot-metadata.outputs.update-type == 'version-update:semver-minor'
+        run: |
+          gh pr merge "$PR_URL" --delete-branch --squash --auto
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ steps.generate-token.outputs.token }}

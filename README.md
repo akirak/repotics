@@ -19,6 +19,13 @@ cargo test
 cargo run -- .
 ```
 
+To run the application straight from the flake without entering the dev shell (the first `--` separates Nix options from application arguments):
+
+```bash
+nix run . -- .
+nix run . -- . --page docs --theme dark
+```
+
 ## Contributing
 
 Bug reports, feature requests and pull requests are all welcome. [SUPPORT.md](SUPPORT.md) says where each kind of question goes. Report a security problem privately through [GitHub Security Advisories](https://github.com/FormulaMonks/renderizr/security/advisories/new), never as a public issue; [SECURITY.md](SECURITY.md) has the response timeline.
