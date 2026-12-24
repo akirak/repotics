@@ -7,6 +7,15 @@
     crane.url = "github:ipetkov/crane";
   };
 
+  nixConfig = {
+    extra-substituters = [
+      "https://akirak.cachix.org"
+    ];
+    extra-trusted-public-keys = [
+      "akirak.cachix.org-1:WJrEMdV1dYyALkOdp/kAECVZ6nAODY5URN05ITFHC+M="
+    ];
+  };
+
   outputs =
     inputs@{ nixpkgs, flake-parts, ... }:
     let
@@ -112,6 +121,8 @@
               pkgs.libxrandr
             ];
           };
+
+          checks.default = config.packages.default;
 
           treefmt = {
             projectRootFile = "flake.nix";
