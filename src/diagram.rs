@@ -382,8 +382,9 @@ impl RelationshipLabelPlugin {
 
 impl Plugin for RelationshipLabelPlugin {
     fn name(&self) -> &'static str {
-        "renderizr_relationship_labels"
+        "repotics_relationship_labels"
     }
+
 
     fn priority(&self) -> i32 {
         130

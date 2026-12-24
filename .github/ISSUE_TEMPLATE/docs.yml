@@ -1,14 +1,14 @@
 name: Documentation problem
-description: Something in Renderizr's own README or docs is wrong, missing, or misleading.
+description: Something in Repotics's own README or docs is wrong, missing, or misleading.
 type: Task
 labels: [documentation, "needs triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        This form is for Renderizr's own documentation. If Renderizr renders *your*
-        workspace's documentation or decisions incorrectly, that is a bug — use the bug
-        report form, so we can ask for the workspace.
+        This form is for Repotics's own documentation. If Repotics renders *your*
+        project's documentation or decisions incorrectly, that is a bug — use the bug
+        report form.
 
   - type: input
     id: location
@@ -41,6 +41,7 @@ body:
     attributes:
       label: Before you post
       options:
-        - label: I agree to follow this project's [Code of Conduct](https://github.com/FormulaMonks/renderizr/blob/main/CODE_OF_CONDUCT.md).
+        - label: I agree to follow this project's [Code of Conduct](https://github.com/akirak/repotics/blob/main/CODE_OF_CONDUCT.md).
           required: true
-        - label: I would be willing to open a pull request — documentation fixes are the easiest first PR here, and [CONTRIBUTING.md](https://github.com/FormulaMonks/renderizr/blob/main/CONTRIBUTING.md) covers setup.
+        - label: I would be willing to open a pull request.
+

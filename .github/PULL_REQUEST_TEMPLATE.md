@@ -1,7 +1,7 @@
 <!--
 Title this PR the way you would write the squash commit: a Conventional Commit subject, e.g. "fix: keep hash routes alive under file://" or "feat(cli): add --router".
 
-CONTRIBUTING.md is the long version of everything below: https://github.com/FormulaMonks/renderizr/blob/main/CONTRIBUTING.md -->
+CONTRIBUTING.md is the long version of everything below: https://github.com/akirak/repotics/blob/main/CONTRIBUTING.md -->
 
 ## 📝 What this changes
 
@@ -20,7 +20,8 @@ What a reviewer can see or try to know the change works, as an ordered list: how
 
 2. Open structurizr-output/index.html in a browser. It needs no server.
 
-When there is more than one case to check, give each one its own <details> block with a <summary> and its own ordered list. When the change can affect what Renderizr draws, render a versioned workspace in every mode it can affect (the default site, `--single-file`) and add a screenshot of each under the step that shows it, as a before/after pair for a visual change: drag them in here, or attach them with `gh pr create --attach`. -->
+When there is more than one case to check, give each one its own <details> block with a <summary> and its own ordered list. When the change can affect what Repotics draws, run the app against a versioned workspace and add a screenshot of each affected surface under the step that shows it, as a before/after pair for a visual change: drag them in here, or attach them with `gh pr create --attach`. -->
+
 
 ## 🔴🟡🟢 Merge danger
 

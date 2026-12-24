@@ -63,7 +63,7 @@ Closes #<issue>
 
 ### What this changes
 
-Say what the change does, in plain words, in less than a paragraph: one to three short sentences a reviewer reads in a few seconds. Lead with what someone using Renderizr notices; leave out how the code does it, since the diff shows that. Skip preambles such as "This PR".
+Say what the change does, in plain words, in less than a paragraph: one to three short sentences a reviewer reads in a few seconds. Lead with what someone using Repotics notices; leave out how the code does it, since the diff shows that. Skip preambles such as "This PR".
 
 Put `Closes #<issue>` on its own line below the summary, so GitHub links and closes the issue. When the change has no issue, leave the line out.
 
@@ -75,7 +75,7 @@ Write the steps as an ordered list, in the order the reviewer follows them: get 
 
 Say what should look the same as before, too. Leave out "run the tests" and "CI is green": CI already says that. When part of the change has nothing visible yet, say so plainly and say when it will show.
 
-When the change can affect what Renderizr draws, show it: run the app against a versioned workspace and attach a screenshot of each affected surface under the step that shows it. A screenshot is proof a reviewer sees for themselves, so it replaces a checkbox that says you looked. When the change cannot affect a render (docs, tooling, tests), say so in one sentence and attach nothing.
+When the change can affect what Repotics draws, show it: run the app against a versioned workspace and attach a screenshot of each affected surface under the step that shows it. A screenshot is proof a reviewer sees for themselves, so it replaces a checkbox that says you looked. When the change cannot affect a render (docs, tooling, tests), say so in one sentence and attach nothing.
 
 When the reviewer has more than one case to check (two engines, both color schemes, the dev server and a single-file build), give each case its own collapsed section[^collapsed] with its own ordered list. Open the first one with `open`, so the reviewer lands on a case without clicking:
 
@@ -168,7 +168,7 @@ Attach screenshots with the GitHub CLI[^attach]: `gh pr create`, `gh pr edit` an
 3. Run `gh pr create` from the folder that holds the body and the screenshots, so the relative paths in the body match the `--attach` paths. Outside the checkout, `gh` cannot find the repository on its own, so name it with `-R <owner>/<repo>`:
 
     ```bash
-    gh pr create -R FormulaMonks/renderizr \
+    gh pr create -R akirak/repotics \
       --title "fix(engine): route edges around boundaries" \
       --body-file pr-body.md \
       --attach ./before-containers-view.png \

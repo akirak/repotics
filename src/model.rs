@@ -1689,7 +1689,7 @@ mod tests {
     #[test]
     fn saves_layout_and_last_saved_view() {
         let path =
-            std::env::temp_dir().join(format!("renderizr-model-test-{}.json", std::process::id()));
+            std::env::temp_dir().join(format!("repotics-model-test-{}.json", std::process::id()));
         std::fs::write(&path, MINIMAL).unwrap();
         let mut loaded = LoadedWorkspace::load(&path).unwrap();
         let positions = HashMap::from([

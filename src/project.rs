@@ -140,7 +140,7 @@ fn load_workspace_with_cli(
 }
 
 fn export_dsl_to_json(dsl: &Path, cli: Option<OsString>) -> Result<String> {
-    let temp = TempDir::new("renderizr-dsl")?;
+    let temp = TempDir::new("repotics-dsl")?;
     let output_dir = temp.path().join("output");
     fs::create_dir_all(&output_dir)
         .with_context(|| format!("Creating temporary directory {}", output_dir.display()))?;
@@ -191,7 +191,7 @@ fn structurizr_command(cli: Option<OsString>) -> Command {
                 command
                     .arg("-c")
                     .arg(format!("{} \"$@\"", cli.to_string_lossy()))
-                    .arg("renderizr-structurizr-cli");
+                    .arg("repotics-structurizr-cli");
                 command
             }
             #[cfg(not(unix))]
@@ -250,7 +250,7 @@ pub struct RecentProjects {
 impl RecentProjects {
     /// Loads the recent list from the app's data directory under `XDG_DATA_HOME`.
     pub fn open() -> Self {
-        let store_path = data_dir().map(|dir| dir.join("renderizr").join("recent-projects.json"));
+        let store_path = data_dir().map(|dir| dir.join("repotics").join("recent-projects.json"));
         Self::load_from(store_path)
     }
 
@@ -366,7 +366,7 @@ impl RecentWorkspaces {
     /// Loads the recent list from the app's data directory under `XDG_DATA_HOME`.
     pub fn open() -> Self {
         let store_path =
-            data_dir().map(|dir| dir.join("renderizr").join("recent-workspace-files.json"));
+            data_dir().map(|dir| dir.join("repotics").join("recent-workspace-files.json"));
         Self::load_from(store_path)
     }
 
@@ -522,7 +522,7 @@ mod tests {
 
     #[test]
     fn discovers_workspace_files_and_skips_generated_directories() {
-        let temp = TempDir::new("renderizr-discovery").unwrap();
+        let temp = TempDir::new("repotics-discovery").unwrap();
         let root = temp.path();
         write(&root.join("workspace.json"), "{}");
         write(&root.join("architecture/workspace.json"), "{}");
@@ -547,7 +547,7 @@ mod tests {
 
     #[test]
     fn resolves_explicit_workspace_against_project() {
-        let temp = TempDir::new("renderizr-explicit").unwrap();
+        let temp = TempDir::new("repotics-explicit").unwrap();
         let root = temp.path();
         write(&root.join("architecture/workspace.dsl"), "");
         write(&root.join("notes.txt"), "");
@@ -593,7 +593,7 @@ mod tests {
 
     #[test]
     fn recent_projects_dedupe_cap_and_prune() {
-        let temp = TempDir::new("renderizr-recent").unwrap();
+        let temp = TempDir::new("repotics-recent").unwrap();
         let store = temp.path().join("data/recent-projects.json");
         let mut recent = RecentProjects::load_from(Some(store.clone()));
         assert!(recent.entries().is_empty());
@@ -634,7 +634,7 @@ mod tests {
 
     #[test]
     fn recent_workspace_files_dedupe_cap_update_and_prune() {
-        let temp = TempDir::new("renderizr-recent-workspaces").unwrap();
+        let temp = TempDir::new("repotics-recent-workspaces").unwrap();
         let root = temp.path().canonicalize().unwrap();
         let store = root.join("data/recent-workspace-files.json");
         let mut recent = RecentWorkspaces::load_from(Some(store.clone()));
@@ -730,7 +730,8 @@ mod tests {
     fn exports_dsl_through_configured_command() {
         use std::os::unix::fs::PermissionsExt;
 
-        let temp = TempDir::new("renderizr-dsl").unwrap();
+        let temp = TempDir::new("repotics-dsl").unwrap();
+
         let dsl = temp.path().join("architecture/workspace.dsl");
         write(&dsl, "workspace { }");
         let script = temp.path().join("fake-structurizr");

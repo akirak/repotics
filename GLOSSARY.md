@@ -1,11 +1,11 @@
-# Renderizr
+# Repotics
 
-Renderizr turns a Structurizr workspace into a static site or a single self-contained HTML file. In edit mode it also changes the layout of the workspace's views; the author keeps writing the model, styles and documentation. This glossary fixes the words we use when we talk about how the engine draws a view and how the author edits one.
+Repotics brings engineering principles to indie projects as a native desktop workbench. This glossary fixes the words we use across the application, its project surfaces, and its Structurizr diagram engine.
 
 ## Language
 
 **Workspace**:
-The Structurizr model, views, styles and documentation that Renderizr receives from a **Workspace file**. The sole source of truth for what Renderizr draws.
+The Structurizr model, views, styles and documentation that Repotics receives from a **Workspace file**. The sole source of truth for what Repotics draws.
 _Avoid_: architecture file
 
 **Project**:
@@ -20,11 +20,11 @@ _Avoid_: project cache, cache database
 A file holding one **Workspace**, either a `workspace.json` JSON file or a Structurizr DSL file (`*.dsl`).
 
 **User settings**:
-The per-user choices Renderizr reads at startup from a TOML file under XDG config home, such as the page theme. Every **Project** shares them.
+The per-user choices Repotics reads at startup from a TOML file under XDG config home, such as the page theme. Every **Project** shares them.
 _Avoid_: preferences, user configuration (a **Workspace** carries its own `configuration` object)
 
 **Application command**:
-A user-invokable operation in Renderizr's command catalog, offered under one stable title, with an optional **Shortcut** and rules for when the operation is available. Every Application command has a place in the **Menu bar** and the **Command palette**: the Menu bar shows it disabled when unavailable, and the palette lists it when available. Operations outside the catalog, such as *Quit*, *About* and opening the **Command palette**, never appear in the Command palette.
+A user-invokable operation in Repotics's command catalog, offered under one stable title, with an optional **Shortcut** and rules for when the operation is available. Every Application command has a place in the **Menu bar** and the **Command palette**: the Menu bar shows it disabled when unavailable, and the palette lists it when available. Operations outside the catalog, such as *Quit*, *About* and opening the **Command palette**, never appear in the Command palette.
 _Avoid_: action, menu item (that is one place an operation appears)
 
 **Command palette**:
@@ -32,7 +32,7 @@ The surface that lists available **Application command**s filtered by title, sho
 _Avoid_: command completion interface, completion menu, command menu
 
 **About dialog**:
-The in-window dialog that *About* opens: Renderizr's name, version, description, license and copyright, with one *Close* action.
+The in-window dialog that *About* opens: Repotics's name, version, description, license and copyright, with one *Close* action.
 _Avoid_: about box, about window, about panel
 
 **Quick open**:
@@ -44,7 +44,7 @@ The key combination bound to an operation, whether an **Application command** or
 _Avoid_: accelerator, keybinding, hotkey
 
 **Application menu**:
-The macOS **Menu bar**'s leading menu named Renderizr, holding *About Renderizr*, *Services* and *Quit Renderizr*. Linux has no application menu: *Quit* sits in the **File menu** and *About* in the **Help menu**.
+The macOS **Menu bar**'s leading menu named Repotics, holding *About Repotics*, *Services* and *Quit Repotics*. Linux has no application menu: *Quit* sits in the **File menu** and *About* in the **Help menu**.
 _Avoid_: main menu, app menu
 
 **Menu bar**:
@@ -76,11 +76,11 @@ The **Menu bar**'s menu for reader pages and tools: *Dashboard*, *Diagrams*, *Do
 The Linux **Menu bar**'s menu holding *About*. macOS puts *About* in the **Application menu** and has no Help menu.
 
 **Quit**:
-The menu operation that closes Renderizr, listed as *Quit Renderizr* in the macOS **Application menu** and *Quit* in the Linux **File menu**. The window close button follows the same unsaved-layout guard.
+The menu operation that closes Repotics, listed as *Quit Repotics* in the macOS **Application menu** and *Quit* in the Linux **File menu**. The window close button follows the same unsaved-layout guard.
 _Avoid_: exit
 
 **Workspace scope**:
-The kind of workspace Structurizr records in `configuration.scope`. A landscape scoped workspace maps the people and software systems of an enterprise and holds no containers, and no documentation or decisions of a software system. A software system scoped workspace details one software system. An unscoped workspace sets no scope. Renderizr renders a lone workspace of any scope, or a set: one landscape scoped workspace, where the reader lands, and the software system scoped workspaces it maps.
+The kind of workspace Structurizr records in `configuration.scope`. A landscape scoped workspace maps the people and software systems of an enterprise and holds no containers, and no documentation or decisions of a software system. A software system scoped workspace details one software system. An unscoped workspace sets no scope. Repotics renders a lone workspace of any scope, or a set: one landscape scoped workspace, where the reader lands, and the software system scoped workspaces it maps.
 _Avoid_: workspace type, workspace kind, team workspace, enterprise workspace
 
 **Workspace trail**:
@@ -96,7 +96,7 @@ One diagram definition in the workspace: a selection of elements and relationshi
 _Avoid_: diagram (that is the drawn result), page
 
 **Mermaid diagram**:
-A flowchart, entity relationship diagram or sequence diagram that Renderizr draws from the Mermaid source an image view carries, styled by the source's own config and, where the source is silent, by the workspace. An image view of any other Mermaid type stays a picture. A Mermaid block in documentation becomes an image view the build adds, so it draws on the diagrams page like any other.
+A flowchart, entity relationship diagram or sequence diagram that Repotics draws from the Mermaid source an image view carries, styled by the source's own config and, where the source is silent, by the workspace. An image view of any other Mermaid type stays a picture. A Mermaid block in documentation becomes an image view the build adds, so it draws on the diagrams page like any other.
 _Avoid_: Mermaid chart, Mermaid view, Mermaid image
 
 **Entity**:
@@ -108,8 +108,8 @@ One row of an entity: a type, a name, optional keys (`PK`, `FK`, `UK`) and an op
 _Avoid_: column, field
 
 **Engine**:
-The part of the page that draws a view: shapes, boundaries, edges, layout and animation. Renderizr draws with the React Flow engine in `src/engine/`.
-_Avoid_: renderer (ambiguous with Renderizr itself), canvas library
+The part of the page that draws a view: shapes, boundaries, edges, layout and animation. Repotics draws with the diagram engine in `src/diagram.rs`.
+_Avoid_: renderer, canvas library
 
 **Diagram contract**:
 The interface the toolbar, view drawer and diagrams page use to drive the engine, independent of which engine is behind it.
@@ -244,11 +244,12 @@ The area a view's `dimensions` set, which frames an export and which edit mode d
 _Avoid_: paper, page, artboard
 
 **Export**:
-A file of one view as drawn, framed by its canvas, with its title block below, that a reader saves from the toolbar or the CLI writes, to use outside Renderizr.
+A file of one view as drawn, framed by its canvas, with its title block below, that a reader saves from the toolbar or the CLI writes, to use outside Repotics.
 _Avoid_: screenshot, download
 
 **Title block**:
-The band below an export's canvas that names the view and gives its description, its author, the date the workspace was last modified and the Renderizr that drew it. Only an export carries one.
+The band below an export's canvas that names the view and gives its description, its author, the date the workspace was last modified and the Repotics version that drew it. Only an export carries one.
+
 _Avoid_: legend, key, metadata
 
 **Selection**:

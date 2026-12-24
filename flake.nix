@@ -61,7 +61,7 @@
                 };
               in
               {
-                pname = "renderizr";
+                pname = "repotics";
                 version = "3.6.0";
                 inherit src;
                 # ferrum-flow's current renderizr branch commit bumped to gpui-pre

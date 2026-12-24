@@ -42,14 +42,14 @@ pub(crate) struct AppMenu {
 
 pub(crate) fn quit_title(platform: MenuPlatform) -> &'static str {
     match platform {
-        MenuPlatform::MacOs => "Quit Renderizr",
+        MenuPlatform::MacOs => "Quit Repotics",
         MenuPlatform::Linux => "Quit",
     }
 }
 
 pub(crate) fn about_title(platform: MenuPlatform) -> &'static str {
     match platform {
-        MenuPlatform::MacOs => "About Renderizr",
+        MenuPlatform::MacOs => "About Repotics",
         MenuPlatform::Linux => "About",
     }
 }
@@ -59,7 +59,7 @@ pub(crate) fn menus(platform: MenuPlatform) -> Vec<AppMenu> {
     let mut menus = Vec::new();
     if platform == MenuPlatform::MacOs {
         menus.push(AppMenu {
-            title: "Renderizr",
+            title: "Repotics",
             items: vec![
                 MenuEntry::About,
                 MenuEntry::Separator,
@@ -191,8 +191,9 @@ mod tests {
         let macos = menus(MenuPlatform::MacOs);
         assert_eq!(
             macos.iter().map(|menu| menu.title).collect::<Vec<_>>(),
-            ["Renderizr", "File", "Edit", "View"]
+            ["Repotics", "File", "Edit", "View"]
         );
+
         assert_eq!(
             macos[0].items,
             [

@@ -1,4 +1,4 @@
-//! Native Renderizr entry point and command-line arguments.
+//! Native Repotics entry point and command-line arguments.
 
 use std::{env, path::PathBuf};
 
@@ -10,16 +10,16 @@ use ely_gpui_component::{
 use gpui::AppContext as _;
 use gpui_platform::application;
 
-use renderizr::{
-    app::{AppPage, RenderizrApp, StartupOptions, bind_keys, window_options},
+use repotics::{
+    app::{AppPage, RepoticsApp, StartupOptions, bind_keys, window_options},
     config::{self, ThemeMode, UserSettings},
 };
 
 const USAGE: &str = "\
-Renderizr — native GPUI viewer for Structurizr workspaces
+Repotics — bring engineering principles to indie projects
 
 USAGE:
-    renderizr [PROJECT_DIR] [OPTIONS]
+    repotics [PROJECT_DIR] [OPTIONS]
 
 OPTIONS:
     -w, --structurizr-workspace <file>        Open this workspace JSON or DSL file
@@ -30,8 +30,8 @@ OPTIONS:
     -h, --help                                Print this help
     -V, --version                             Print the version
 
-Without PROJECT_DIR, Renderizr opens the project wizard.
-Renderizr reads user settings from the XDG config home; --theme overrides the file.
+Without PROJECT_DIR, Repotics opens the project wizard.
+Repotics reads user settings from the XDG config home; --theme overrides the file.
 ";
 
 fn main() -> Result<()> {
@@ -41,7 +41,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if parsed.version {
-        println!("renderizr {}", env!("CARGO_PKG_VERSION"));
+        println!("repotics {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
 
@@ -49,7 +49,7 @@ fn main() -> Result<()> {
         Ok(settings) => settings,
         Err(error) => {
             log::warn!("Ignoring user settings: {error:#}");
-            eprintln!("renderizr: ignoring user settings: {error:#}");
+            eprintln!("repotics: ignoring user settings: {error:#}");
             UserSettings::default()
         }
     };
@@ -65,7 +65,7 @@ fn main() -> Result<()> {
 
     application().with_assets(Assets).run(move |cx| {
         if let Err(error) = ely_gpui_component::init(cx) {
-            eprintln!("renderizr: Ely failed to start: {error:#}");
+            eprintln!("repotics: Ely failed to start: {error:#}");
             cx.quit();
             return;
         }
@@ -73,14 +73,15 @@ fn main() -> Result<()> {
         Theme::set_mode_now(if dark { Mode::Dark } else { Mode::Light }, cx);
         let options = window_options(cx);
         let opened = cx.open_window(options, |window, cx| {
-            cx.new(|cx| RenderizrApp::new(startup.clone(), window, cx))
+            cx.new(|cx| RepoticsApp::new(startup.clone(), window, cx))
         });
         if let Err(error) = opened {
-            log::error!("renderizr: could not open window: {error:#}");
-            eprintln!("renderizr: could not open window: {error:#}");
+            log::error!("repotics: could not open window: {error:#}");
+            eprintln!("repotics: could not open window: {error:#}");
             cx.quit();
         }
     });
+
     Ok(())
 }
 

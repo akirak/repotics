@@ -27,7 +27,7 @@ impl ThemeMode {
     }
 }
 
-/// The user settings Renderizr reads from its TOML file.
+/// The user settings Repotics reads from its TOML file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UserSettings {
@@ -70,7 +70,7 @@ fn config_path() -> Option<PathBuf> {
 }
 
 fn config_path_from(xdg_config_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
-    config_dir_from(xdg_config_home, home).map(|dir| dir.join("renderizr").join("config.toml"))
+    config_dir_from(xdg_config_home, home).map(|dir| dir.join("repotics").join("config.toml"))
 }
 
 fn config_dir_from(xdg_config_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
@@ -99,7 +99,7 @@ mod tests {
                 Some(OsString::from("/tmp/xdg-config")),
                 Some(OsString::from("/home/akira"))
             ),
-            Some(PathBuf::from("/tmp/xdg-config/renderizr/config.toml"))
+            Some(PathBuf::from("/tmp/xdg-config/repotics/config.toml"))
         );
         for xdg_config_home in [
             None,
@@ -108,7 +108,7 @@ mod tests {
         ] {
             assert_eq!(
                 config_path_from(xdg_config_home, Some(OsString::from("/home/akira"))),
-                Some(PathBuf::from("/home/akira/.config/renderizr/config.toml"))
+                Some(PathBuf::from("/home/akira/.config/repotics/config.toml"))
             );
         }
         assert_eq!(config_path_from(None, None), None);
@@ -152,7 +152,8 @@ mod tests {
             .unwrap()
             .as_nanos();
         let dir =
-            std::env::temp_dir().join(format!("renderizr-config-{}-{nanos}", std::process::id()));
+            std::env::temp_dir().join(format!("repotics-config-{}-{nanos}", std::process::id()));
+
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
 

@@ -282,14 +282,14 @@ impl ProjectIndex {
 pub fn cache_db_path_in(data_dir: &Path, project: &Path) -> PathBuf {
     let digest = Sha256::digest(project.as_os_str().as_encoded_bytes());
     data_dir
-        .join("renderizr")
+        .join("repotics")
         .join(CACHE_DIRECTORY)
         .join(format!("{digest:x}.sqlite"))
 }
 
 /// Removes index databases whose recorded project directory no longer exists.
 pub fn prune_orphans(data_dir: &Path) {
-    let directory = data_dir.join("renderizr").join(CACHE_DIRECTORY);
+    let directory = data_dir.join("repotics").join(CACHE_DIRECTORY);
     let Ok(entries) = fs::read_dir(&directory) else {
         return;
     };
@@ -955,7 +955,7 @@ mod tests {
 
     fn temporary_project(name: &str) -> PathBuf {
         let root = std::env::temp_dir().join(format!(
-            "renderizr-index-{name}-{}-{}",
+            "repotics-index-{name}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1161,7 +1161,7 @@ mod tests {
         let index = ProjectIndex::in_data_dir(&data, &project);
         index.refresh().unwrap();
         let db_path = index.db_path().to_path_buf();
-        assert!(db_path.starts_with(data.join("renderizr/project-cache")));
+        assert!(db_path.starts_with(data.join("repotics/project-cache")));
         fs::write(&db_path, "not sqlite").unwrap();
         let snapshot = index.refresh().unwrap();
         assert!(snapshot.files.is_empty());

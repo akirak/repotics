@@ -1,5 +1,5 @@
 name: Bug report
-description: Renderizr crashed, or the page it produced is wrong.
+description: Repotics crashed, or the screen it produced is wrong.
 type: Bug
 labels: [bug, "needs triage"]
 body:
@@ -36,7 +36,7 @@ body:
     attributes:
       label: The exact command you ran
       description: Verbatim, including every flag.
-      placeholder: npx github:FormulaMonks/renderizr ./workspace.json --single-file --font Inter
+      placeholder: repotics ./my-project --page diagrams --theme dark
     validations:
       required: true
 
@@ -57,14 +57,11 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: "Output of `npx --yes envinfo --system --binaries`, plus which Renderizr you ran: the ref after `#` in your npx command, or `git rev-parse --short HEAD` from a clone. Renderizr needs Node 22.13 or newer."
+      description: "Output of `repotics --version` (or `git rev-parse --short HEAD` from a clone) and your OS."
       render: shell
       placeholder: |
-        Renderizr: main @ 15b1bbe
-          System:
-            OS: macOS 26.6.1
-          Binaries:
-            Node: 24.19.0
+        Repotics: main @ 15b1bbe
+        OS: Linux (Wayland)
     validations:
       required: true
 
@@ -79,7 +76,7 @@ body:
     id: workspace-source
     attributes:
       label: Where does the workspace come from?
-      description: How the JSON reaches Renderizr, not what it models.
+      description: How the workspace reaches Repotics, not what it models.
       options:
         - A local workspace.json file
         - A URL passed on the command line
@@ -92,9 +89,10 @@ body:
     attributes:
       label: Before you post
       options:
-        - label: I agree to follow this project's [Code of Conduct](https://github.com/FormulaMonks/renderizr/blob/main/CODE_OF_CONDUCT.md).
+        - label: I agree to follow this project's [Code of Conduct](https://github.com/akirak/repotics/blob/main/CODE_OF_CONDUCT.md).
           required: true
-        - label: I searched the [existing issues](https://github.com/FormulaMonks/renderizr/issues?q=is%3Aissue), including closed ones, and this is not a duplicate.
+        - label: I searched the [existing issues](https://github.com/akirak/repotics/issues?q=is%3Aissue), including closed ones, and this is not a duplicate.
           required: true
-        - label: The same workspace renders correctly in Structurizr's own tooling, so this looks like a Renderizr bug rather than a modeling one.
-        - label: I would be willing to open a pull request — [CONTRIBUTING.md](https://github.com/FormulaMonks/renderizr/blob/main/CONTRIBUTING.md) covers setup and tests.
+        - label: The same workspace renders correctly in Structurizr's own tooling, so this looks like a Repotics bug rather than a modeling one.
+        - label: I would be willing to open a pull request.
+

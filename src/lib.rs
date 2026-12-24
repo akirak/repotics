@@ -1,4 +1,5 @@
-//! Renderizr: a native GPUI viewer for Structurizr workspaces.
+//! Repotics: bring engineering principles to indie projects.
+
 
 pub mod app;
 mod command;

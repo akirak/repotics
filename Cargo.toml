@@ -1,19 +1,21 @@
 [package]
-name = "renderizr"
+name = "repotics"
 version = "3.6.0"
 edition = "2024"
 rust-version = "1.95"
-description = "Render Structurizr workspaces as native GPUI diagrams, documentation and decisions."
+description = "Bring engineering principles to indie projects. From onboarding to production. A software workbench for making the project sane. A kitchen sink for best practices."
+repository = "https://github.com/akirak/repotics"
 license = "MIT"
 publish = false
 
 [lib]
-name = "renderizr"
+name = "repotics"
 path = "src/lib.rs"
 
 [[bin]]
-name = "renderizr"
+name = "repotics"
 path = "src/main.rs"
+
 
 [dependencies]
 anyhow = "1"

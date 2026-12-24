@@ -1,5 +1,5 @@
 name: Feature request
-description: Suggest a capability or a flag Renderizr does not have yet.
+description: Suggest a capability or a flag Repotics does not have yet.
 type: Feature
 labels: [enhancement, "needs triage"]
 body:
@@ -17,7 +17,7 @@ body:
   - type: textarea
     id: proposal
     attributes:
-      label: What would you like Renderizr to do?
+      label: What would you like Repotics to do?
       description: If you have a flag name or an output shape in mind, spell it out. `--help` in `scripts/cli.js` is the current surface.
       placeholder: |
         A `--router path` flag that emits one HTML file per view instead of routing in the
@@ -28,7 +28,7 @@ body:
   - type: dropdown
     id: area
     attributes:
-      label: Which part of Renderizr does this touch?
+      label: Which part of Repotics does this touch?
       description: A guess is fine — leave it blank if none of these fit.
       options:
         - CLI flags and build options
@@ -50,8 +50,9 @@ body:
     attributes:
       label: Before you post
       options:
-        - label: I agree to follow this project's [Code of Conduct](https://github.com/FormulaMonks/renderizr/blob/main/CODE_OF_CONDUCT.md).
+        - label: I agree to follow this project's [Code of Conduct](https://github.com/akirak/repotics/blob/main/CODE_OF_CONDUCT.md).
           required: true
-        - label: I searched the [existing issues](https://github.com/FormulaMonks/renderizr/issues?q=is%3Aissue), including closed ones, and this is not a duplicate.
+        - label: I searched the [existing issues](https://github.com/akirak/repotics/issues?q=is%3Aissue), including closed ones, and this is not a duplicate.
           required: true
-        - label: I would be willing to open a pull request — [CONTRIBUTING.md](https://github.com/FormulaMonks/renderizr/blob/main/CONTRIBUTING.md) covers setup and tests.
+        - label: I would be willing to open a pull request.
+

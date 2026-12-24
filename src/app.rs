@@ -53,7 +53,7 @@ use crate::{
 };
 
 actions!(
-    renderizr,
+    repotics,
     [
         OpenDirectory,
         ToggleCommandPalette,
@@ -66,20 +66,20 @@ actions!(
 const DOCS_RAIL_BREAKPOINT: f32 = 1160.0;
 
 #[derive(Clone, PartialEq, Action)]
-#[action(namespace = renderizr, no_json)]
+#[action(namespace = repotics, no_json)]
 pub struct OpenRecentProject {
     path: PathBuf,
 }
 
 #[derive(Clone, PartialEq, Action)]
-#[action(namespace = renderizr, no_json)]
+#[action(namespace = repotics, no_json)]
 pub struct OpenRecentWorkspace {
     project: PathBuf,
     workspace: PathBuf,
 }
 
 #[derive(Clone, PartialEq, Action)]
-#[action(namespace = renderizr, no_json)]
+#[action(namespace = repotics, no_json)]
 pub struct RunApplicationCommand {
     command: ApplicationCommand,
 }
@@ -147,8 +147,8 @@ pub struct StartupOptions {
     pub dark: bool,
 }
 
-/// The root view of the Renderizr desktop application.
-pub struct RenderizrApp {
+/// The root view of the Repotics desktop application.
+pub struct RepoticsApp {
     startup: StartupOptions,
     project_dir: Option<PathBuf>,
     workspace_files: Vec<PathBuf>,
@@ -204,7 +204,7 @@ pub struct RenderizrApp {
     toaster: Entity<Toaster>,
 }
 
-impl RenderizrApp {
+impl RepoticsApp {
     /// Opens the project or the project wizard into the application view.
     pub fn new(options: StartupOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let toaster = cx.new(|_| Toaster::default());
@@ -217,7 +217,7 @@ impl RenderizrApp {
         });
         let palette_input_subscription = cx.subscribe(
             &palette_input,
-            |this: &mut RenderizrApp, _, event: &InputEvent, cx| {
+            |this: &mut RepoticsApp, _, event: &InputEvent, cx| {
                 if *event == InputEvent::Changed {
                     this.palette_selected = 0;
                     this.palette_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -232,7 +232,7 @@ impl RenderizrApp {
         });
         let quick_open_input_subscription = cx.subscribe(
             &quick_open_input,
-            |this: &mut RenderizrApp, _, event: &InputEvent, cx| {
+            |this: &mut RepoticsApp, _, event: &InputEvent, cx| {
                 if *event == InputEvent::Changed {
                     this.quick_open_selected = 0;
                     this.quick_open_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -648,7 +648,7 @@ impl RenderizrApp {
 
     fn warn_index_failure(&mut self, message: &str, cx: &mut Context<Self>) {
         log::warn!("Project index unavailable: {message}");
-        eprintln!("renderizr: project index unavailable: {message}");
+        eprintln!("repotics: project index unavailable: {message}");
         if !self.index_warning_shown {
             self.index_warning_shown = true;
             self.notify(
@@ -1780,7 +1780,7 @@ impl RenderizrApp {
         let view = cx.weak_entity();
         Dialog::new(
             ("about-dialog", self.about_generation),
-            "About Renderizr",
+            "About Repotics",
             move |_window, cx| {
                 view.update(cx, |this, cx| {
                     this.about_open = false;
@@ -1794,12 +1794,12 @@ impl RenderizrApp {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(div().font_weight(FontWeight::SEMIBOLD).child("Renderizr"))
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Repotics"))
                 .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
         )
         .child(env!("CARGO_PKG_DESCRIPTION"))
         .child(format!("License: {}", env!("CARGO_PKG_LICENSE")))
-        .child("© 2024–2026 Monks Tech Services")
+        .child("© 2024–2026 Monks Tech Services; © 2026 Akira Komamura")
         .action(|close| {
             Button::new("about-close", "Close")
                 .variant(ButtonVariant::Primary)
@@ -1883,11 +1883,11 @@ impl RenderizrApp {
                     Ok(Ok(Some(mut paths))) => paths.pop(),
                     Ok(Ok(None)) => None,
                     Ok(Err(error)) => {
-                        log::error!("renderizr: directory picker failed: {error:#}");
+                        log::error!("repotics: directory picker failed: {error:#}");
                         None
                     }
                     Err(_) => {
-                        log::error!("renderizr: directory picker closed without an answer");
+                        log::error!("repotics: directory picker closed without an answer");
                         None
                     }
                 };
@@ -1901,7 +1901,7 @@ impl RenderizrApp {
                 }) {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) | Err(error) => {
-                        log::error!("renderizr: opening project failed: {error:#}");
+                        log::error!("repotics: opening project failed: {error:#}");
                     }
                 }
             })
@@ -2469,8 +2469,8 @@ impl RenderizrApp {
                     String::new(),
                 ),
                 None => (
-                    "Renderizr".to_string(),
-                    "Native Structurizr workspace viewer".to_string(),
+                    "Repotics".to_string(),
+                    "A software workbench for indie projects".to_string(),
                     String::new(),
                 ),
             },
@@ -3867,14 +3867,14 @@ impl RenderizrApp {
                             .text_size(theme.text_size(TextSize::Xxl))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors.fg)
-                            .child("Renderizr"),
+                            .child("Repotics"),
                     )
                     .child(
                         div()
                             .text_size(theme.text_size(TextSize::Md))
                             .text_color(colors.fg_muted)
                             .child(
-                                "Open a project directory to browse its Structurizr workspaces.",
+                                "Open a project directory to browse its workspaces, documentation and decisions.",
                             ),
                     )
                     .child(
@@ -4030,7 +4030,7 @@ fn quick_open_item_parts(item: &QuickOpenItem) -> (String, String, String, Tone)
     }
 }
 
-fn open_file_externally(path: &Path, cx: &mut Context<RenderizrApp>) {
+fn open_file_externally(path: &Path, cx: &mut Context<RepoticsApp>) {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     cx.open_url(&file_url(&path));
 }
@@ -4051,7 +4051,7 @@ fn image_view_page(
     view: &ResolvedView,
     image: crate::model::ImageContent,
     mermaid: Option<String>,
-    cx: &mut Context<RenderizrApp>,
+    cx: &mut Context<RepoticsApp>,
 ) -> AnyElement {
     let theme = cx.theme();
     let colors = theme.colors.clone();
@@ -4194,7 +4194,7 @@ fn image_view_page(
         .into_any_element()
 }
 
-impl RenderizrApp {
+impl RepoticsApp {
     fn window_frame(
         &self,
         content: AnyElement,
@@ -4203,7 +4203,7 @@ impl RenderizrApp {
     ) -> AnyElement {
         let theme = cx.theme();
         div()
-            .id("renderizr-root")
+            .id("repotics-root")
             .size_full()
             .flex()
             .flex_col()
@@ -4248,7 +4248,7 @@ impl RenderizrApp {
     }
 }
 
-impl Render for RenderizrApp {
+impl Render for RepoticsApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(error) = self.startup_error.clone() {
             let content = div()
@@ -4382,7 +4382,8 @@ pub fn window_options(cx: &mut App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
-            title: Some("Renderizr".into()),
+            title: Some("Repotics".into()),
+
             ..TitlebarOptions::default()
         }),
         window_min_size: Some(Size::new(px(960.0), px(620.0))),
