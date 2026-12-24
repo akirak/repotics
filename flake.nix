@@ -91,16 +91,37 @@
               };
           };
 
-          packages.default = craneLib.buildPackage (
-            commonArgs
-            // {
-              cargoArtifacts = craneLib.buildDepsOnly commonArgs;
-            }
-          );
+          packages = {
+            default = craneLib.buildPackage (
+              commonArgs
+              // {
+                cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+              }
+            );
+
+            docs =
+              let
+                docsSrc = lib.fileset.toSource {
+                  root = ./docs;
+                  fileset = lib.fileset.unions [
+                    ./docs/book.toml
+                    ./docs/src
+                  ];
+                };
+              in
+              pkgs.runCommand "repotics-docs"
+                {
+                  nativeBuildInputs = [ pkgs.mdbook ];
+                }
+                ''
+                  mdbook build ${docsSrc} --dest-dir "$out"
+                '';
+          };
 
           devShells.default = craneLib.devShell {
             inputsFrom = [ config.packages.default ];
             packages = [
+              pkgs.mdbook
               pkgs.rust-analyzer-unwrapped
               pkgs.structurizr-cli
             ];
@@ -122,7 +143,10 @@
             ];
           };
 
-          checks.default = config.packages.default;
+          checks = {
+            default = config.packages.default;
+            docs = config.packages.docs;
+          };
 
           treefmt = {
             projectRootFile = "flake.nix";

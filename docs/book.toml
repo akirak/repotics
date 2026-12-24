@@ -1,0 +1,16 @@
+[book]
+title = "Repotics"
+description = "Bring engineering principles to indie projects."
+authors = ["Akira Komamura"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+
+[output.html]
+default-theme = "light"
+preferred-dark-theme = "coal"
+git-repository-url = "https://github.com/akirak/repotics"
+edit-url-template = "https://github.com/akirak/repotics/edit/main/docs/{path}"
+site-url = "/repotics/"
