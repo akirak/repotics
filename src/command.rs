@@ -12,6 +12,11 @@ pub(crate) const COMMAND_PALETTE_SHORTCUT: &str = "cmd-shift-p";
 #[cfg(not(target_os = "macos"))]
 pub(crate) const COMMAND_PALETTE_SHORTCUT: &str = "ctrl-shift-p";
 
+#[cfg(target_os = "macos")]
+pub(crate) const QUICK_OPEN_SHORTCUT: &str = "cmd-p";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const QUICK_OPEN_SHORTCUT: &str = "ctrl-p";
+
 /// A user-invokable operation with one stable title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ApplicationCommand {
@@ -32,6 +37,7 @@ pub(crate) enum ApplicationCommand {
     DoneEditing,
     EditLayout,
     OpenDirectory,
+    QuickOpen,
     Redo,
     SaveLayout,
     ToggleTheme,
@@ -40,7 +46,7 @@ pub(crate) enum ApplicationCommand {
 
 impl ApplicationCommand {
     /// Every application command in title order.
-    pub(crate) const ALL: [Self; 21] = [
+    pub(crate) const ALL: [Self; 22] = [
         Self::AlignBottom,
         Self::AlignHorizontalCenters,
         Self::AlignLeft,
@@ -58,6 +64,7 @@ impl ApplicationCommand {
         Self::DoneEditing,
         Self::EditLayout,
         Self::OpenDirectory,
+        Self::QuickOpen,
         Self::Redo,
         Self::SaveLayout,
         Self::ToggleTheme,
@@ -83,6 +90,7 @@ impl ApplicationCommand {
             Self::DoneEditing => "Done editing",
             Self::EditLayout => "Edit layout",
             Self::OpenDirectory => "Open directory",
+            Self::QuickOpen => "Quick open",
             Self::Redo => "Redo",
             Self::SaveLayout => "Save layout",
             Self::ToggleTheme => "Toggle theme",
@@ -93,6 +101,7 @@ impl ApplicationCommand {
     pub(crate) fn shortcut(self) -> Option<&'static str> {
         match self {
             Self::OpenDirectory => Some(OPEN_DIRECTORY_SHORTCUT),
+            Self::QuickOpen => Some(QUICK_OPEN_SHORTCUT),
             _ => None,
         }
     }
@@ -163,11 +172,17 @@ mod tests {
     }
 
     #[test]
-    fn only_open_directory_has_a_shortcut() {
+    fn open_directory_and_quick_open_have_shortcuts() {
         let with_shortcuts: Vec<_> = ApplicationCommand::ALL
             .into_iter()
             .filter(|command| command.shortcut().is_some())
             .collect();
-        assert_eq!(with_shortcuts, vec![ApplicationCommand::OpenDirectory]);
+        assert_eq!(
+            with_shortcuts,
+            vec![
+                ApplicationCommand::OpenDirectory,
+                ApplicationCommand::QuickOpen
+            ]
+        );
     }
 }

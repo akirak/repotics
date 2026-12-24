@@ -4,7 +4,7 @@ Date: 2026-12-24
 
 ## Status
 
-Accepted
+Accepted; amended by [41. Render project Markdown and project ADRs](0041-render-project-markdown-and-project-adrs.md) so Project documents and Project ADRs appear without a selected workspace.
 
 ## Context
 

@@ -12,6 +12,10 @@ _Avoid_: architecture file
 A directory containing source code that holds zero or more **Workspace file**s. A project with no **Workspace file** is blank.
 _Avoid_: folder
 
+**Project index**:
+The derived catalog of a **Project**'s files and the **View**s, documentation sections and decisions of its loaded **Workspace file**s that **Quick open** searches. **Project** files remain the source of truth; deleting the index changes nothing about the project.
+_Avoid_: project cache, cache database
+
 **Workspace file**:
 A file holding one **Workspace**, either a `workspace.json` JSON file or a Structurizr DSL file (`*.dsl`).
 
@@ -26,6 +30,10 @@ _Avoid_: action, menu item (that is one place an application command appears)
 **Command palette**:
 The surface that lists available **Application command**s filtered by title, shows each command's **Shortcut** when it has one, and invokes the selected command.
 _Avoid_: command completion interface, completion menu, command menu
+
+**Quick open**:
+The surface that lists a **Project**'s files and the **View**s, documentation sections and decisions of its loaded **Workspace file**s filtered by a typed query, and opens the selected result. It is not the **Command palette**.
+_Avoid_: completion interface, command palette (that lists **Application command**s), file picker (that is the operating system's dialog)
 
 **Shortcut**:
 The key combination bound to an **Application command**.
@@ -249,6 +257,14 @@ _Avoid_: smart guide, snap line
 **Documentation scope**:
 The workspace, a software system, a container or a component, with the documentation sections and decisions it carries. The documentation page holds the sections of every documentation scope in one tree that follows the model, and the decisions page holds the decisions of every documentation scope in one list. An element offers its own documentation scope, and an instance offers the one of the element it instantiates.
 _Avoid_: scope (that is a workspace scope), element documentation, docs scope
+
+**Project document**:
+A Markdown file in a **Project** that the documentation page renders. A project document under an `adr` directory is a **Project ADR** and appears on the decisions page instead.
+_Avoid_: loose document, external doc, workspace documentation (that is documentation a **Workspace** carries)
+
+**Project ADR**:
+A **Project document** under an `adr` directory, shown in a separate project group on the decisions page rather than mixed with workspace decisions.
+_Avoid_: project decision record, external ADR
 
 **Diagram card**:
 The card a documentation section or decision shows in place of a Mermaid block or an embedded view: the diagram's type, its title and a link that opens it on the diagrams page. The documentation page draws no diagram.

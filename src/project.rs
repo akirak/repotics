@@ -482,13 +482,16 @@ fn canonical_workspace_file(path: &Path) -> Option<PathBuf> {
     path.canonicalize().ok()
 }
 
-fn data_dir() -> Option<PathBuf> {
+pub(crate) fn data_dir() -> Option<PathBuf> {
     data_dir_from(env::var_os("XDG_DATA_HOME"), env::var_os("HOME"))
 }
 
 fn data_dir_from(xdg_data_home: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
     if let Some(dir) = xdg_data_home.filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(dir));
+        let path = PathBuf::from(dir);
+        if path.is_absolute() {
+            return Some(path);
+        }
     }
     home.filter(|value| !value.is_empty())
         .map(|home| PathBuf::from(home).join(".local/share"))
@@ -576,6 +579,13 @@ mod tests {
         );
         assert_eq!(
             data_dir_from(Some(OsString::new()), Some(OsString::from("/home/akira"))),
+            Some(PathBuf::from("/home/akira/.local/share"))
+        );
+        assert_eq!(
+            data_dir_from(
+                Some(OsString::from("relative/data")),
+                Some(OsString::from("/home/akira"))
+            ),
             Some(PathBuf::from("/home/akira/.local/share"))
         );
         assert_eq!(data_dir_from(None, None), None);

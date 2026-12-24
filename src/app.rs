@@ -28,21 +28,33 @@ use ely_gpui_component::{
 use ferrum_flow::FlowCanvas;
 use gpui::{
     Action, AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle, FontWeight,
-    IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem, ObjectFit, ParentElement,
-    PathPromptOptions, Render, SharedString, Size, Styled, Subscription, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, actions, div, point, prelude::*, px, size,
+    IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem, Modifiers, MouseButton, MouseDownEvent,
+    ObjectFit, ParentElement, PathPromptOptions, PlatformInput, Render, SharedString, Size, Styled,
+    Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, anchored, div,
+    point, prelude::*, px, size,
 };
 
 use crate::{
     command::{
-        ApplicationCommand, COMMAND_PALETTE_SHORTCUT, OPEN_DIRECTORY_SHORTCUT, filter_commands,
+        ApplicationCommand, COMMAND_PALETTE_SHORTCUT, OPEN_DIRECTORY_SHORTCUT, QUICK_OPEN_SHORTCUT,
+        filter_commands,
     },
     diagram::{self, AlignKind, DistributeKind},
-    model::{Decision, LoadedWorkspace, ResolvedView},
+    document,
+    model::{Decision, DocSection, LoadedWorkspace, ResolvedView},
     project::{self, RecentProjects, RecentWorkspaces, WorkspaceKind},
+    project_index::{
+        self, Fingerprint, ProjectFileKind, ProjectIndex, ProjectSnapshot, QuickOpenItem,
+        SessionWorkspace, WorkspaceObject, WorkspaceObjectKind,
+    },
 };
 
-actions!(renderizr, [OpenDirectory, ToggleCommandPalette]);
+actions!(
+    renderizr,
+    [OpenDirectory, ToggleCommandPalette, ToggleQuickOpen]
+);
+
+const DOCS_RAIL_BREAKPOINT: f32 = 1160.0;
 
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = renderizr, no_json)]
@@ -62,7 +74,20 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(OPEN_DIRECTORY_SHORTCUT, OpenDirectory, None),
         KeyBinding::new(COMMAND_PALETTE_SHORTCUT, ToggleCommandPalette, None),
+        KeyBinding::new(QUICK_OPEN_SHORTCUT, ToggleQuickOpen, None),
     ]);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SelectedDocument {
+    Workspace(String),
+    Project(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SelectedDecision {
+    Workspace(String),
+    Project(String),
 }
 
 /// The four reader pages.
@@ -126,11 +151,15 @@ pub struct RenderizrApp {
     canvas_subscription: Option<Subscription>,
     edit_mode: bool,
     dirty: Arc<AtomicBool>,
-    selected_section: Option<String>,
-    selected_decision: Option<String>,
+    selected_document: Option<SelectedDocument>,
+    selected_decision: Option<SelectedDecision>,
     decision_filter: Option<String>,
     doc_scroll: gpui::ScrollHandle,
     doc_sections: Entity<Sections>,
+    doc_toc_open: bool,
+    doc_toc_focus: FocusHandle,
+    doc_toc_previous_focus: Option<FocusHandle>,
+    pending_toc_scroll: Option<(SharedString, gpui::Point<gpui::Pixels>)>,
     decision_scroll: gpui::ScrollHandle,
     root_focus: FocusHandle,
     palette_open: bool,
@@ -140,6 +169,19 @@ pub struct RenderizrApp {
     palette_selected: usize,
     palette_scroll: gpui::ScrollHandle,
     _palette_input_subscription: Subscription,
+    quick_open_open: bool,
+    quick_open_input: Entity<TextInput>,
+    quick_open_focus: FocusHandle,
+    quick_open_previous_focus: Option<FocusHandle>,
+    quick_open_selected: usize,
+    quick_open_scroll: gpui::ScrollHandle,
+    _quick_open_input_subscription: Subscription,
+    project_index: Option<ProjectIndex>,
+    project_snapshot: ProjectSnapshot,
+    session_workspaces: Vec<SessionWorkspace>,
+    project_generation: u64,
+    project_index_tasks: usize,
+    index_warning_shown: bool,
     toaster: Entity<Toaster>,
 }
 
@@ -164,7 +206,24 @@ impl RenderizrApp {
                 }
             },
         );
+        let quick_open_input = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .placeholder("Type a file or workspace object")
+                .label("Search files and workspace objects")
+        });
+        let quick_open_input_subscription = cx.subscribe(
+            &quick_open_input,
+            |this: &mut RenderizrApp, _, event: &InputEvent, cx| {
+                if *event == InputEvent::Changed {
+                    this.quick_open_selected = 0;
+                    this.quick_open_scroll.set_offset(point(px(0.0), px(0.0)));
+                    cx.notify();
+                }
+            },
+        );
         let palette_focus = cx.focus_handle();
+        let quick_open_focus = cx.focus_handle();
+        let doc_toc_focus = cx.focus_handle();
         let root_focus = cx.focus_handle();
         let dark = options.dark || cx.theme().is_dark();
         let startup = if options.project.is_none() {
@@ -200,11 +259,15 @@ impl RenderizrApp {
             canvas_subscription: None,
             edit_mode: false,
             dirty: Arc::new(AtomicBool::new(false)),
-            selected_section: None,
+            selected_document: None,
             selected_decision: None,
             decision_filter: None,
             doc_scroll,
             doc_sections,
+            doc_toc_open: false,
+            doc_toc_focus,
+            doc_toc_previous_focus: None,
+            pending_toc_scroll: None,
             decision_scroll: gpui::ScrollHandle::new(),
             root_focus,
             palette_open: false,
@@ -214,8 +277,22 @@ impl RenderizrApp {
             palette_selected: 0,
             palette_scroll: gpui::ScrollHandle::new(),
             _palette_input_subscription: palette_input_subscription,
+            quick_open_open: false,
+            quick_open_input,
+            quick_open_focus,
+            quick_open_previous_focus: None,
+            quick_open_selected: 0,
+            quick_open_scroll: gpui::ScrollHandle::new(),
+            _quick_open_input_subscription: quick_open_input_subscription,
+            project_index: None,
+            project_snapshot: ProjectSnapshot::default(),
+            session_workspaces: Vec::new(),
+            project_generation: 0,
+            project_index_tasks: 0,
+            index_warning_shown: false,
             toaster,
         };
+        project_index::prune_application_orphans();
         window.focus(&app.root_focus, cx);
         if let Some(project_dir) = options.project {
             app.open_project(
@@ -274,6 +351,8 @@ impl RenderizrApp {
             log::warn!("Could not record recent project: {error:#}");
         }
         self.sync_menus(cx);
+        self.initialize_project_index(&project_dir, cx);
+        self.start_project_refresh(cx);
         let explicit_path = match explicit {
             Some(given) => match project::resolve_explicit_workspace(&project_dir, &given) {
                 Ok(path) => Some(path),
@@ -323,9 +402,10 @@ impl RenderizrApp {
         self.canvas_subscription = None;
         self.edit_mode = false;
         self.dirty.store(false, Ordering::Relaxed);
-        self.selected_section = None;
+        self.selected_document = None;
         self.selected_decision = None;
         self.decision_filter = None;
+        self.doc_toc_open = false;
         self.doc_scroll.set_offset(point(px(0.0), px(0.0)));
         let scroll = self.doc_scroll.clone();
         self.doc_sections = cx.new(|_| Sections::new(scroll));
@@ -350,9 +430,10 @@ impl RenderizrApp {
         self.canvas_subscription = None;
         self.edit_mode = false;
         self.dirty.store(false, Ordering::Relaxed);
-        self.selected_section = None;
+        self.selected_document = None;
         self.selected_decision = None;
         self.decision_filter = None;
+        self.doc_toc_open = false;
         self.page = AppPage::Dashboard;
         match project::load_workspace(&path) {
             Ok((workspace, kind)) => {
@@ -363,15 +444,37 @@ impl RenderizrApp {
                 }
                 self.sync_menus(cx);
                 self.workspace_is_dsl = kind == WorkspaceKind::Dsl;
-                let page = choose_initial_page(&workspace, requested_page);
+                let project_has_docs = self
+                    .project_snapshot
+                    .files
+                    .iter()
+                    .any(|file| file.kind == ProjectFileKind::Document);
+                let project_has_decisions = self
+                    .project_snapshot
+                    .files
+                    .iter()
+                    .any(|file| file.kind == ProjectFileKind::Adr);
+                let page = choose_initial_page(
+                    &workspace,
+                    requested_page,
+                    project_has_docs,
+                    project_has_decisions,
+                );
                 let view_key = requested_view
                     .filter(|key| workspace.view(key).is_some())
                     .or_else(|| workspace.default_view.clone());
-                self.selected_section = workspace.sections.first().map(|s| s.key.clone());
-                self.selected_decision = workspace.decisions.first().map(|d| d.key.clone());
+                self.selected_document = workspace
+                    .sections
+                    .first()
+                    .map(|section| SelectedDocument::Workspace(section.key.clone()));
+                self.selected_decision = workspace
+                    .decisions
+                    .first()
+                    .map(|decision| SelectedDecision::Workspace(decision.key.clone()));
                 self.doc_scroll.set_offset(point(px(0.0), px(0.0)));
                 let scroll = self.doc_scroll.clone();
                 self.doc_sections = cx.new(|_| Sections::new(scroll));
+                self.index_loaded_workspace(&path, &workspace, cx);
                 self.workspace = Some(workspace);
                 self.page = page;
                 self.edit_mode =
@@ -386,6 +489,145 @@ impl RenderizrApp {
             }
         }
         cx.notify();
+    }
+
+    fn initialize_project_index(&mut self, project: &Path, cx: &mut Context<Self>) {
+        self.project_generation = self.project_generation.wrapping_add(1);
+        self.project_index_tasks = 0;
+        self.project_snapshot = ProjectSnapshot::default();
+        self.session_workspaces.clear();
+        self.project_index = match ProjectIndex::for_project(project) {
+            Ok(index) => {
+                match index.load_snapshot() {
+                    Ok(snapshot) => self.apply_snapshot(snapshot),
+                    Err(error) => self.warn_index_failure(&format!("{error:#}"), cx),
+                }
+                Some(index)
+            }
+            Err(error) => {
+                self.warn_index_failure(&format!("{error:#}"), cx);
+                None
+            }
+        };
+    }
+
+    fn apply_snapshot(&mut self, mut snapshot: ProjectSnapshot) {
+        if let Some(project) = self.project_dir.clone() {
+            project_index::merge_session_objects(&mut snapshot, &project, &self.session_workspaces);
+        }
+        self.project_snapshot = snapshot;
+    }
+
+    fn start_project_refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.project_dir.clone() else {
+            return;
+        };
+        let generation = self.project_generation;
+        self.project_index_tasks += 1;
+        let index = self.project_index.clone();
+        let task = cx.background_spawn(async move {
+            match index {
+                Some(index) => match index.refresh() {
+                    Ok(snapshot) => (snapshot, None),
+                    Err(error) => (
+                        project_index::scan_project_snapshot(&project),
+                        Some(format!("{error:#}")),
+                    ),
+                },
+                None => (
+                    project_index::scan_project_snapshot(&project),
+                    Some("Project index is unavailable".to_string()),
+                ),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let (snapshot, error) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.project_generation != generation {
+                    return;
+                }
+                this.project_index_tasks = this.project_index_tasks.saturating_sub(1);
+                this.apply_snapshot(snapshot);
+                if let Some(error) = error {
+                    this.warn_index_failure(&error, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn index_loaded_workspace(
+        &mut self,
+        path: &Path,
+        workspace: &LoadedWorkspace,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project_dir.clone() else {
+            return;
+        };
+        let Some(fingerprint) = project_index::file_fingerprint(path) else {
+            return;
+        };
+        let objects = project_index::workspace_objects_for(&project, path, workspace);
+        self.session_workspaces
+            .retain(|entry| entry.workspace != path);
+        self.session_workspaces.push(SessionWorkspace {
+            workspace: path.to_path_buf(),
+            fingerprint,
+            objects: objects.clone(),
+        });
+        project_index::merge_session_objects(
+            &mut self.project_snapshot,
+            &project,
+            &self.session_workspaces,
+        );
+        self.start_workspace_index(path.to_path_buf(), objects, fingerprint, cx);
+    }
+
+    fn start_workspace_index(
+        &mut self,
+        workspace_path: PathBuf,
+        objects: Vec<WorkspaceObject>,
+        fingerprint: Fingerprint,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = self.project_index.clone() else {
+            return;
+        };
+        let generation = self.project_generation;
+        self.project_index_tasks += 1;
+        let task = cx.background_spawn(async move {
+            index.index_workspace_and_refresh(&workspace_path, &objects, fingerprint)
+        });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.project_generation != generation {
+                    return;
+                }
+                this.project_index_tasks = this.project_index_tasks.saturating_sub(1);
+                match outcome {
+                    Ok(snapshot) => this.apply_snapshot(snapshot),
+                    Err(error) => this.warn_index_failure(&format!("{error:#}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn warn_index_failure(&mut self, message: &str, cx: &mut Context<Self>) {
+        log::warn!("Project index unavailable: {message}");
+        eprintln!("renderizr: project index unavailable: {message}");
+        if !self.index_warning_shown {
+            self.index_warning_shown = true;
+            self.notify(
+                "Project index unavailable; using an in-memory project search.",
+                Severity::Warning,
+                cx,
+            );
+        }
     }
 
     fn select_workspace(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
@@ -468,15 +710,22 @@ impl RenderizrApp {
         self.open_project(path, None, page, view, edit, false, window, cx);
     }
 
+    fn close_overlays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_open {
+            self.close_command_palette(window, cx);
+        }
+        if self.quick_open_open {
+            self.close_quick_open(window, cx);
+        }
+    }
+
     fn open_directory_action(
         &mut self,
         _: &OpenDirectory,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.palette_open {
-            self.close_command_palette(window, cx);
-        }
+        self.close_overlays(window, cx);
         self.run_application_command(ApplicationCommand::OpenDirectory, window, cx);
     }
 
@@ -486,9 +735,7 @@ impl RenderizrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.palette_open {
-            self.close_command_palette(window, cx);
-        }
+        self.close_overlays(window, cx);
         if self.refuse_unsaved_edits(cx) {
             return;
         }
@@ -501,9 +748,7 @@ impl RenderizrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.palette_open {
-            self.close_command_palette(window, cx);
-        }
+        self.close_overlays(window, cx);
         if self.refuse_unsaved_edits(cx) {
             return;
         }
@@ -520,19 +765,12 @@ impl RenderizrApp {
                 self.workspace.is_some() && self.page != AppPage::Diagrams
             }
             ApplicationCommand::Documentation => {
-                self.page != AppPage::Documentation
-                    && self
-                        .workspace
-                        .as_ref()
-                        .is_some_and(|workspace| !workspace.sections.is_empty())
+                self.page != AppPage::Documentation && self.has_documentation()
             }
             ApplicationCommand::Decisions => {
-                self.page != AppPage::Decisions
-                    && self
-                        .workspace
-                        .as_ref()
-                        .is_some_and(|workspace| !workspace.decisions.is_empty())
+                self.page != AppPage::Decisions && self.has_decisions()
             }
+            ApplicationCommand::QuickOpen => self.project_dir.is_some(),
             ApplicationCommand::EditLayout => {
                 self.page == AppPage::Diagrams
                     && !self.edit_mode
@@ -595,6 +833,7 @@ impl RenderizrApp {
                 self.toggle_edit_mode(window, cx)
             }
             ApplicationCommand::OpenDirectory => self.choose_project_directory(window, cx),
+            ApplicationCommand::QuickOpen => self.open_quick_open(window, cx),
             ApplicationCommand::Redo => self.redo(cx),
             ApplicationCommand::SaveLayout => self.save_layout(cx),
             ApplicationCommand::ToggleTheme => self.toggle_theme(window, cx),
@@ -653,6 +892,9 @@ impl RenderizrApp {
     }
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.quick_open_open {
+            self.close_quick_open(window, cx);
+        }
         if self.palette_open {
             return;
         }
@@ -864,6 +1106,352 @@ impl RenderizrApp {
             .into_any_element()
     }
 
+    fn toggle_quick_open_action(
+        &mut self,
+        _: &ToggleQuickOpen,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.quick_open_open {
+            self.close_quick_open(window, cx);
+        } else {
+            self.open_quick_open(window, cx);
+        }
+    }
+
+    fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.project_dir.is_none() {
+            return;
+        }
+        if self.palette_open {
+            self.close_command_palette(window, cx);
+        }
+        if self.quick_open_open {
+            return;
+        }
+        self.quick_open_previous_focus = window.focused(cx);
+        self.quick_open_selected = 0;
+        self.quick_open_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.quick_open_input
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.quick_open_open = true;
+        self.start_project_refresh(cx);
+        cx.notify();
+        let focus = self.quick_open_input.read(cx).focus().clone();
+        window.focus(&focus, cx);
+    }
+
+    fn close_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.quick_open_open {
+            return;
+        }
+        self.quick_open_open = false;
+        self.quick_open_selected = 0;
+        match self.quick_open_previous_focus.take() {
+            Some(previous) => window.focus(&previous, cx),
+            None => window.focus(&self.root_focus, cx),
+        }
+        cx.notify();
+    }
+
+    fn quick_open_results(&self, query: &str) -> Vec<QuickOpenItem> {
+        project_index::quick_open_items(&self.project_snapshot, query)
+    }
+
+    fn move_quick_open_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let query = self.quick_open_input.read(cx).text().trim().to_owned();
+        let count = self.quick_open_results(&query).len();
+        if count == 0 {
+            return;
+        }
+        let current = self.quick_open_selected.min(count - 1) as isize;
+        let next = (current + delta).rem_euclid(count as isize) as usize;
+        if next != self.quick_open_selected {
+            self.quick_open_selected = next;
+            self.quick_open_scroll.scroll_to_item(next);
+            cx.notify();
+        }
+    }
+
+    fn quick_open_up_action(&mut self, _: &Up, _: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.move_quick_open_selection(-1, cx);
+    }
+
+    fn quick_open_down_action(&mut self, _: &Down, _: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.move_quick_open_selection(1, cx);
+    }
+
+    fn quick_open_enter_action(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
+        cx.stop_propagation();
+        self.invoke_selected_quick_open_item(window, cx);
+    }
+
+    fn quick_open_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+            cx.stop_propagation();
+            self.close_quick_open(window, cx);
+        }
+    }
+
+    fn invoke_selected_quick_open_item(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let query = self.quick_open_input.read(cx).text().trim().to_owned();
+        let item = self
+            .quick_open_results(&query)
+            .get(self.quick_open_selected)
+            .cloned();
+        if let Some(item) = item {
+            self.invoke_quick_open_item(item, window, cx);
+        }
+    }
+
+    fn invoke_quick_open_item(
+        &mut self,
+        item: QuickOpenItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.quick_open_open {
+            return;
+        }
+        self.close_quick_open(window, cx);
+        self.activate_quick_open_item(item, window, cx);
+    }
+
+    fn activate_quick_open_item(
+        &mut self,
+        item: QuickOpenItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project_dir.clone() else {
+            return;
+        };
+        match item {
+            QuickOpenItem::File(file) => match file.kind {
+                ProjectFileKind::Workspace => {
+                    let path = project_index::key_path(&project, &file.path);
+                    self.activate_workspace_file(path, window, cx);
+                }
+                ProjectFileKind::Document => self.show_project_document(file.path, cx),
+                ProjectFileKind::Adr => self.show_project_adr(file.path, cx),
+                ProjectFileKind::File => {
+                    let path = project_index::key_path(&project, &file.path);
+                    if path.is_file() {
+                        open_file_externally(&path, cx);
+                    }
+                }
+            },
+            QuickOpenItem::WorkspaceObject(object) => {
+                self.activate_workspace_object(object, window, cx)
+            }
+        }
+    }
+
+    fn activate_workspace_file(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !path.is_file() {
+            self.notify(
+                format!("Workspace file no longer exists: {}", path.display()),
+                Severity::Warning,
+                cx,
+            );
+            return;
+        }
+        if self.edit_mode && self.dirty.load(Ordering::Relaxed) {
+            self.notify(
+                "Save or discard layout changes before opening another workspace file.",
+                Severity::Warning,
+                cx,
+            );
+            return;
+        }
+        if self.selected_workspace.as_deref() == Some(path.as_path()) && self.workspace.is_some() {
+            return;
+        }
+        let requested_page = match self.page {
+            AppPage::Documentation | AppPage::Decisions | AppPage::Diagrams => Some(self.page),
+            AppPage::Dashboard => None,
+        };
+        self.load_selected_workspace(path, requested_page, None, false, window, cx);
+    }
+
+    fn activate_workspace_object(
+        &mut self,
+        object: WorkspaceObject,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project_dir.clone() else {
+            return;
+        };
+        let path = project_index::key_path(&project, &object.workspace_path);
+        if !path.is_file() {
+            self.notify(
+                format!("Workspace file no longer exists: {}", path.display()),
+                Severity::Warning,
+                cx,
+            );
+            return;
+        }
+        let is_current =
+            self.selected_workspace.as_deref() == Some(path.as_path()) && self.workspace.is_some();
+        if !is_current {
+            if self.edit_mode && self.dirty.load(Ordering::Relaxed) {
+                self.notify(
+                    "Save or discard layout changes before opening another workspace file.",
+                    Severity::Warning,
+                    cx,
+                );
+                return;
+            }
+            let (page, view) = match object.kind {
+                WorkspaceObjectKind::View => (AppPage::Diagrams, Some(object.object_key.clone())),
+                WorkspaceObjectKind::Documentation => (AppPage::Documentation, None),
+                WorkspaceObjectKind::Decision => (AppPage::Decisions, None),
+            };
+            self.load_selected_workspace(path, Some(page), view, false, window, cx);
+            if self.load_error.is_some() {
+                return;
+            }
+        }
+        match object.kind {
+            WorkspaceObjectKind::View => {
+                self.select_page(AppPage::Diagrams, window, cx);
+                if self.page == AppPage::Diagrams {
+                    self.select_view(object.object_key, window, cx);
+                }
+            }
+            WorkspaceObjectKind::Documentation => {
+                self.select_page(AppPage::Documentation, window, cx);
+                if self.page == AppPage::Documentation {
+                    self.show_workspace_document(object.object_key, cx);
+                }
+            }
+            WorkspaceObjectKind::Decision => {
+                self.select_page(AppPage::Decisions, window, cx);
+                if self.page == AppPage::Decisions {
+                    self.decision_filter = None;
+                    self.show_workspace_decision(object.object_key, cx);
+                }
+            }
+        }
+    }
+
+    fn quick_open_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let query = self.quick_open_input.read(cx).text().trim().to_owned();
+        let items = self.quick_open_results(&query);
+        let selected = self.quick_open_selected.min(items.len().saturating_sub(1));
+        let view = cx.entity().downgrade();
+        let rows: Vec<AnyElement> = items
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                let (label, description, badge, tone) = quick_open_item_parts(item);
+                let item = item.clone();
+                div()
+                    .px_1()
+                    .child(
+                        ListItem::new(("quick-open-row", index), label)
+                            .description(description)
+                            .selected(index == selected)
+                            .trailing(Badge::new(badge).tone(tone))
+                            .on_click({
+                                let view = view.clone();
+                                move |_, window, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.invoke_quick_open_item(item.clone(), window, cx);
+                                    })
+                                    .ok();
+                                }
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let empty = self.project_snapshot.files.is_empty()
+            && self.project_snapshot.workspace_objects.is_empty();
+        let list = if items.is_empty() {
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .text_color(colors.fg_subtle)
+                .child(if empty && self.project_index_tasks > 0 {
+                    "Indexing project…"
+                } else {
+                    "No matching files or objects"
+                })
+                .into_any_element()
+        } else {
+            ScrollArea::new("quick-open-list")
+                .vertical()
+                .track_scroll(&self.quick_open_scroll)
+                .flex_1()
+                .min_h_0()
+                .children(rows)
+                .into_any_element()
+        };
+
+        let search = div()
+            .flex_none()
+            .p_3()
+            .border_b_1()
+            .border_color(colors.border)
+            .child(
+                Input::new(&self.quick_open_input)
+                    .size(ControlSize::Md)
+                    .clearable()
+                    .prefix(
+                        Icon::new(IconName::Search)
+                            .size(IconSize::Sm)
+                            .color(colors.fg_subtle),
+                    ),
+            );
+
+        let card = div()
+            .id("quick-open")
+            .flex()
+            .flex_col()
+            .w(theme.palette_size().width)
+            .h(theme.palette_size().height)
+            .rounded(theme.radius(Radius::Xl))
+            .bg(colors.overlay)
+            .border_1()
+            .border_color(colors.border)
+            .shadow(theme.elevation(Elevation::Modal))
+            .text_size(theme.text_size(TextSize::Sm))
+            .text_color(colors.fg)
+            .capture_action(cx.listener(Self::quick_open_up_action))
+            .capture_action(cx.listener(Self::quick_open_down_action))
+            .capture_action(cx.listener(Self::quick_open_enter_action))
+            .capture_key_down(cx.listener(Self::quick_open_key_down))
+            .child(search)
+            .child(list);
+
+        let dismiss = view;
+        Backdrop::new("quick-open-scrim")
+            .on_dismiss(move |window, cx| {
+                let _ = dismiss.update(cx, |this, cx| this.close_quick_open(window, cx));
+            })
+            .child(FocusScope::new(&self.quick_open_focus).trap().child(card))
+            .into_any_element()
+    }
+
     #[cfg(target_os = "macos")]
     fn menu_bar(&self, _cx: &mut Context<Self>) -> AnyElement {
         div().into_any_element()
@@ -999,11 +1587,39 @@ impl RenderizrApp {
         self.resolved_view = Some(resolved);
     }
 
+    fn has_documentation(&self) -> bool {
+        self.workspace
+            .as_ref()
+            .is_some_and(|workspace| !workspace.sections.is_empty())
+            || self
+                .project_snapshot
+                .files
+                .iter()
+                .any(|file| file.kind == ProjectFileKind::Document)
+    }
+
+    fn has_decisions(&self) -> bool {
+        self.workspace
+            .as_ref()
+            .is_some_and(|workspace| !workspace.decisions.is_empty())
+            || self
+                .project_snapshot
+                .files
+                .iter()
+                .any(|file| file.kind == ProjectFileKind::Adr)
+    }
+
     fn select_page(&mut self, page: AppPage, window: &mut Window, cx: &mut Context<Self>) {
         if page == self.page {
             return;
         }
-        if page != AppPage::Dashboard && self.workspace.is_none() {
+        let available = match page {
+            AppPage::Dashboard => true,
+            AppPage::Diagrams => self.workspace.is_some(),
+            AppPage::Documentation => self.has_documentation(),
+            AppPage::Decisions => self.has_decisions(),
+        };
+        if !available {
             return;
         }
         if self.edit_mode && self.dirty.load(Ordering::Relaxed) {
@@ -1013,6 +1629,9 @@ impl RenderizrApp {
                 cx,
             );
             return;
+        }
+        if self.doc_toc_open {
+            self.close_doc_toc_popup(window, cx);
         }
         self.edit_mode = false;
         self.dirty.store(false, Ordering::Relaxed);
@@ -1117,17 +1736,65 @@ impl RenderizrApp {
         cx.notify();
     }
 
-    fn select_section(&mut self, key: String, cx: &mut Context<Self>) {
-        self.selected_section = Some(key);
+    fn reset_doc_scroll(&mut self, cx: &mut Context<Self>) {
         self.doc_scroll.set_offset(point(px(0.0), px(0.0)));
         let scroll = self.doc_scroll.clone();
         self.doc_sections = cx.new(|_| Sections::new(scroll));
+        self.doc_toc_open = false;
+        self.doc_toc_previous_focus = None;
+        self.pending_toc_scroll = None;
+    }
+
+    fn show_workspace_document(&mut self, key: String, cx: &mut Context<Self>) {
+        self.page = AppPage::Documentation;
+        self.selected_document = Some(SelectedDocument::Workspace(key));
+        self.reset_doc_scroll(cx);
         cx.notify();
     }
 
-    fn select_decision(&mut self, key: String, cx: &mut Context<Self>) {
-        self.selected_decision = Some(key);
+    fn show_project_document(&mut self, path: String, cx: &mut Context<Self>) {
+        self.page = AppPage::Documentation;
+        self.selected_document = Some(SelectedDocument::Project(path));
+        self.reset_doc_scroll(cx);
+        cx.notify();
+    }
+
+    fn show_workspace_decision(&mut self, key: String, cx: &mut Context<Self>) {
+        self.page = AppPage::Decisions;
+        self.selected_decision = Some(SelectedDecision::Workspace(key));
         self.decision_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.doc_toc_open = false;
+        cx.notify();
+    }
+
+    fn show_project_adr(&mut self, path: String, cx: &mut Context<Self>) {
+        self.page = AppPage::Decisions;
+        self.selected_decision = Some(SelectedDecision::Project(path));
+        self.decision_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.doc_toc_open = false;
+        cx.notify();
+    }
+
+    fn toggle_doc_toc_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.doc_toc_open {
+            self.close_doc_toc_popup(window, cx);
+        } else {
+            self.doc_toc_previous_focus = window.focused(cx);
+            self.doc_toc_open = true;
+            cx.notify();
+            window.focus(&self.doc_toc_focus, cx);
+        }
+    }
+
+    fn close_doc_toc_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.doc_toc_open {
+            return;
+        }
+        self.doc_toc_open = false;
+        match self.doc_toc_previous_focus.take() {
+            Some(previous) => window.focus(&previous, cx),
+            None => window.focus(&self.root_focus, cx),
+        }
         cx.notify();
     }
 
@@ -1136,30 +1803,96 @@ impl RenderizrApp {
         cx.notify();
     }
 
-    fn open_markdown_link(&mut self, url: &str, cx: &mut Context<Self>) {
+    fn open_markdown_link(
+        &mut self,
+        url: &str,
+        source_file: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let url = url.trim();
         if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
             cx.open_url(url);
             return;
         }
-        if let Some(fragment) = url.strip_prefix('#') {
-            if fragment.is_empty() || fragment.starts_with('/') {
-                return;
-            }
-            if let Some(decision_key) = self
-                .find_decision(fragment)
-                .map(|decision| decision.key.clone())
+        let (target, fragment) = match url.split_once('#') {
+            Some((target, fragment)) => (target, Some(fragment)),
+            None => (url, None),
+        };
+        if target.is_empty() {
+            if let Some(fragment) = fragment
+                && !fragment.is_empty()
+                && !fragment.starts_with('/')
             {
-                self.decision_filter = None;
-                self.selected_decision = Some(decision_key);
-                self.page = AppPage::Decisions;
-                self.decision_scroll.set_offset(point(px(0.0), px(0.0)));
-                cx.notify();
+                if let Some(decision_key) = self
+                    .find_decision(fragment)
+                    .map(|decision| decision.key.clone())
+                {
+                    self.decision_filter = None;
+                    self.show_workspace_decision(decision_key, cx);
+                    return;
+                }
+                if let Some(anchor) = self.heading_anchor_for_fragment(fragment) {
+                    // The Markdown renderer scrolls headings through TableOfContents only.
+                    // Drive a one-entry proxy at the pointer once it has been laid out.
+                    let pointer = window.mouse_position();
+                    let position = point(
+                        (pointer.x - px(6.0)).max(px(0.0)),
+                        (pointer.y - px(6.0)).max(px(0.0)),
+                    );
+                    self.pending_toc_scroll = Some((anchor, position));
+                    cx.notify();
+                    let view = cx.entity().downgrade();
+                    let origin = position;
+                    window.on_next_frame(move |window, _| {
+                        window.on_next_frame(move |window, cx| {
+                            window.dispatch_event(
+                                PlatformInput::MouseDown(MouseDownEvent {
+                                    button: MouseButton::Left,
+                                    position: point(origin.x + px(6.0), origin.y + px(6.0)),
+                                    modifiers: Modifiers::default(),
+                                    click_count: 1,
+                                    first_mouse: false,
+                                }),
+                                cx,
+                            );
+                            let _ = view.update(cx, |this, cx| {
+                                this.pending_toc_scroll = None;
+                                cx.notify();
+                            });
+                        });
+                    });
+                }
             }
             return;
         }
-        let target = url.split('#').next().unwrap_or(url);
-        if target.ends_with(".md") {
+
+        if target.to_ascii_lowercase().ends_with(".md") {
+            if let (Some(project), Some(source)) =
+                (self.project_dir.as_deref(), source_file.as_deref())
+                && let Some(path) = project_index::resolve_relative_path(source, target)
+            {
+                let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+                let keys = [
+                    project_index::path_key(project, &canonical),
+                    project_index::path_key(project, &path),
+                ];
+                for key in keys {
+                    if let Some(doc) = self.project_snapshot.file(&key) {
+                        match doc.kind {
+                            ProjectFileKind::Document => {
+                                self.show_project_document(key, cx);
+                                return;
+                            }
+                            ProjectFileKind::Adr => {
+                                self.show_project_adr(key, cx);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
             let wanted = target.rsplit('/').next().unwrap_or(target);
             let section_key = self.workspace.as_ref().and_then(|workspace| {
                 workspace
@@ -1176,25 +1909,75 @@ impl RenderizrApp {
                     .map(|section| section.key.clone())
             });
             if let Some(key) = section_key {
-                self.selected_section = Some(key);
-                self.page = AppPage::Documentation;
-                self.doc_scroll.set_offset(point(px(0.0), px(0.0)));
-                let scroll = self.doc_scroll.clone();
-                self.doc_sections = cx.new(|_| Sections::new(scroll));
-                cx.notify();
+                self.show_workspace_document(key, cx);
             }
+            return;
         }
+
+        if let Some(source) = source_file.as_deref()
+            && let Some(path) = project_index::resolve_relative_path(source, target)
+            && path.is_file()
+        {
+            open_file_externally(&path, cx);
+        }
+    }
+
+    fn current_document_body(&self) -> Option<String> {
+        let workspace_sections: &[DocSection] = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.sections.as_slice())
+            .unwrap_or(&[]);
+        let project_docs = self.project_snapshot.project_documents();
+        let selected_workspace = match &self.selected_document {
+            Some(SelectedDocument::Workspace(key)) => workspace_sections
+                .iter()
+                .find(|section| &section.key == key),
+            _ => None,
+        };
+        let selected_project = match &self.selected_document {
+            Some(SelectedDocument::Project(path)) => {
+                project_docs.iter().copied().find(|doc| &doc.path == path)
+            }
+            _ => None,
+        };
+        let (selected_workspace, selected_project) =
+            if selected_workspace.is_some() || selected_project.is_some() {
+                (selected_workspace, selected_project)
+            } else if let Some(section) = workspace_sections.first() {
+                (Some(section), None)
+            } else {
+                (None, project_docs.first().copied())
+            };
+        if let Some(section) = selected_workspace {
+            return Some(document::without_leading_heading(&section.content));
+        }
+        if let Some(doc) = selected_project {
+            let project_dir = self
+                .project_dir
+                .as_deref()
+                .unwrap_or_else(|| Path::new("."));
+            let path = project_index::key_path(project_dir, &doc.path);
+            let content = std::fs::read_to_string(path).ok()?;
+            return Some(document::project_document_parts(&content, &doc.path).1);
+        }
+        None
+    }
+
+    fn heading_anchor_for_fragment(&self, fragment: &str) -> Option<SharedString> {
+        let body = self.current_document_body()?;
+        let outline = ely_gpui_component::documents::outline(&body);
+        heading_anchor_for_fragment(&outline, fragment)
     }
 
     fn find_decision(&self, number: &str) -> Option<&Decision> {
         let workspace = self.workspace.as_ref()?;
         if self.page == AppPage::Decisions
-            && let Some(current) = self.selected_decision.as_deref().and_then(|key| {
-                workspace
-                    .decisions
-                    .iter()
-                    .find(|decision| decision.key == key)
-            })
+            && let Some(SelectedDecision::Workspace(key)) = &self.selected_decision
+            && let Some(current) = workspace
+                .decisions
+                .iter()
+                .find(|decision| &decision.key == key)
             && let Some(found) = workspace.decision_in_scope(&current.scope_key, number)
         {
             return Some(found);
@@ -1279,14 +2062,8 @@ impl RenderizrApp {
                 ),
             },
         };
-        let has_docs = self
-            .workspace
-            .as_ref()
-            .is_some_and(|workspace| !workspace.sections.is_empty());
-        let has_decisions = self
-            .workspace
-            .as_ref()
-            .is_some_and(|workspace| !workspace.decisions.is_empty());
+        let has_docs = self.has_documentation();
+        let has_decisions = self.has_decisions();
 
         let mut segments = SegmentedControl::new("page-nav", self.page.slug()).segment(
             "dashboard",
@@ -1295,13 +2072,12 @@ impl RenderizrApp {
         );
         if self.workspace.is_some() {
             segments = segments.segment("diagrams", ApplicationCommand::Diagrams.title(), None);
-            if has_docs {
-                segments =
-                    segments.segment("docs", ApplicationCommand::Documentation.title(), None);
-            }
-            if has_decisions {
-                segments = segments.segment("adrs", ApplicationCommand::Decisions.title(), None);
-            }
+        }
+        if has_docs {
+            segments = segments.segment("docs", ApplicationCommand::Documentation.title(), None);
+        }
+        if has_decisions {
+            segments = segments.segment("adrs", ApplicationCommand::Decisions.title(), None);
         }
         let segments = segments.size(ControlSize::Sm).on_change(cx.listener(
             |this, value: &SharedString, window, cx| {
@@ -1737,11 +2513,14 @@ impl RenderizrApp {
             .into_any_element()
     }
 
-    fn docs_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(workspace) = &self.workspace else {
-            return div().into_any_element();
-        };
-        if workspace.sections.is_empty() {
+    fn docs_page(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let workspace_sections: &[DocSection] = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.sections.as_slice())
+            .unwrap_or(&[]);
+        let project_docs = self.project_snapshot.project_documents();
+        if workspace_sections.is_empty() && project_docs.is_empty() {
             return div()
                 .size_full()
                 .flex()
@@ -1751,50 +2530,167 @@ impl RenderizrApp {
                     EmptyState::new(
                         "no-docs",
                         IconName::BookOpen,
-                        "No documentation in this workspace",
+                        "No documentation in this project",
                     )
-                    .body("Add a documentation section to workspace.json to read it here."),
+                    .body("Add Markdown files to the project or documentation sections to workspace.json."),
                 )
                 .into_any_element();
         }
         let theme = cx.theme();
         let colors = theme.colors.clone();
-        let selected = self
-            .selected_section
-            .as_ref()
-            .and_then(|key| {
-                workspace
-                    .sections
-                    .iter()
-                    .find(|section| &section.key == key)
-            })
-            .unwrap_or(&workspace.sections[0]);
-        let selected_key = selected.key.clone();
-        let body = without_leading_heading(&selected.content);
-        let outline = ely_gpui_component::documents::outline(&body);
-        let table_of_contents = (!outline.is_empty()).then(|| {
-            let mut toc = TableOfContents::new("doc-toc", &self.doc_sections);
-            for (anchor, label, depth) in outline {
-                toc = toc.entry(anchor, label, depth);
+        let selected_workspace = match &self.selected_document {
+            Some(SelectedDocument::Workspace(key)) => workspace_sections
+                .iter()
+                .find(|section| &section.key == key),
+            _ => None,
+        };
+        let selected_project = match &self.selected_document {
+            Some(SelectedDocument::Project(path)) => {
+                project_docs.iter().copied().find(|doc| &doc.path == path)
             }
-            toc
-        });
+            _ => None,
+        };
+        let (selected_workspace, selected_project) =
+            if selected_workspace.is_some() || selected_project.is_some() {
+                (selected_workspace, selected_project)
+            } else if let Some(section) = workspace_sections.first() {
+                (Some(section), None)
+            } else {
+                (None, project_docs.first().copied())
+            };
+        let selected_key = selected_workspace
+            .map(|section| SelectedDocument::Workspace(section.key.clone()))
+            .or_else(|| selected_project.map(|doc| SelectedDocument::Project(doc.path.clone())));
 
-        let rows: Vec<AnyElement> = workspace
-            .sections
+        let project_dir = self
+            .project_dir
+            .as_deref()
+            .unwrap_or_else(|| Path::new("."));
+        let (scope_label, title, body, base, source_file, render_key): (
+            String,
+            String,
+            String,
+            Arc<Path>,
+            Option<PathBuf>,
+            String,
+        ) = if let Some(section) = selected_workspace {
+            let base: Arc<Path> = self
+                .workspace
+                .as_ref()
+                .and_then(|workspace| workspace.path.parent())
+                .map(Arc::from)
+                .unwrap_or_else(|| Arc::from(Path::new(".")));
+            let source_file = self
+                .workspace
+                .as_ref()
+                .map(|workspace| workspace.path.clone());
+            (
+                section.scope_label.clone(),
+                section.title.clone(),
+                document::without_leading_heading(&section.content),
+                base,
+                source_file,
+                format!("workspace-{}", section.key),
+            )
+        } else if let Some(doc) = selected_project {
+            let path = project_index::key_path(project_dir, &doc.path);
+            let base: Arc<Path> = path
+                .parent()
+                .map(Arc::from)
+                .unwrap_or_else(|| Arc::from(Path::new(".")));
+            match std::fs::read_to_string(&path) {
+                Ok(content) => {
+                    let (document_title, body) =
+                        document::project_document_parts(&content, &doc.path);
+                    (
+                        "Project document".to_string(),
+                        document_title,
+                        body,
+                        base,
+                        Some(path),
+                        format!("project-{}", doc.path),
+                    )
+                }
+                Err(error) => {
+                    return div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_8()
+                        .child(
+                            ErrorView::new(
+                                "project-document-error",
+                                IconName::TriangleAlert,
+                                "Could not read project document",
+                            )
+                            .detail(format!("{}: {error}", path.display())),
+                        )
+                        .into_any_element();
+                }
+            }
+        } else {
+            return div().into_any_element();
+        };
+
+        let outline = ely_gpui_component::documents::outline(&body);
+        let toc_available = !outline.is_empty();
+        let wide = window.viewport_size().width >= px(DOCS_RAIL_BREAKPOINT);
+        let narrow = !wide;
+
+        let workspace_rows: Vec<AnyElement> = workspace_sections
             .iter()
             .enumerate()
             .map(|(index, section)| {
                 let key = section.key.clone();
                 ListItem::new(("doc-row", index), section.title.clone())
                     .description(section.scope_label.clone())
-                    .selected(section.key == selected_key)
+                    .selected(
+                        selected_key == Some(SelectedDocument::Workspace(section.key.clone())),
+                    )
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_section(key.clone(), cx);
+                        this.show_workspace_document(key.clone(), cx);
                     }))
                     .into_any_element()
             })
             .collect();
+        let project_rows: Vec<AnyElement> = project_docs
+            .iter()
+            .enumerate()
+            .map(|(index, file)| {
+                let path = file.path.clone();
+                ListItem::new(("project-doc-row", index), file.path.clone())
+                    .description(file.title.clone())
+                    .selected(selected_key == Some(SelectedDocument::Project(file.path.clone())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.show_project_document(path.clone(), cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect();
+
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .p_2()
+            .children(workspace_rows);
+        if !project_docs.is_empty() {
+            list = list
+                .child(
+                    div()
+                        .mt_2()
+                        .pt_2()
+                        .px(px(12.0))
+                        .border_t_1()
+                        .border_color(colors.border)
+                        .text_size(theme.text_size(TextSize::Xs))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.fg_subtle)
+                        .child("Project files"),
+                )
+                .children(project_rows);
+        }
 
         let sidebar = div()
             .w(px(310.0))
@@ -1824,7 +2720,7 @@ impl RenderizrApp {
                         div()
                             .text_size(theme.text_size(TextSize::Xs))
                             .text_color(colors.fg_subtle)
-                            .child(workspace.sections.len().to_string()),
+                            .child((workspace_sections.len() + project_docs.len()).to_string()),
                     ),
             )
             .child(
@@ -1832,49 +2728,149 @@ impl RenderizrApp {
                     .vertical()
                     .flex_1()
                     .min_h_0()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .p_2()
-                            .children(rows)
-                            .when_some(table_of_contents, |list, toc| {
-                                list.child(
-                                    div()
-                                        .mt_2()
-                                        .pt_2()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .border_t_1()
-                                        .border_color(colors.border)
-                                        .child(
-                                            div()
-                                                .px_3()
-                                                .text_size(theme.text_size(TextSize::Xs))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(colors.fg_subtle)
-                                                .child("On this page"),
-                                        )
-                                        .child(toc),
-                                )
-                            }),
-                    ),
+                    .child(list),
             );
 
-        let section_key = selected.key.clone();
-        let base: Arc<std::path::Path> = workspace
-            .path
-            .parent()
-            .map(Arc::from)
-            .unwrap_or_else(|| Arc::from(std::path::Path::new(".")));
-        let content = MarkdownRenderer::new(format!("doc-markdown-{section_key}"), body)
+        let source_for_link = source_file.clone();
+        let content = MarkdownRenderer::new(format!("doc-markdown-{render_key}"), body)
             .base(base)
             .sections(&self.doc_sections)
-            .on_link(cx.listener(|this, url, _, cx| {
-                this.open_markdown_link(url, cx);
+            .on_link(cx.listener(move |this, url, window, cx| {
+                this.open_markdown_link(url, source_for_link.clone(), window, cx);
             }));
+        let title_block = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .min_w_0()
+            .child(
+                div()
+                    .text_size(theme.text_size(TextSize::Xs))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.fg_subtle)
+                    .child(scope_label),
+            )
+            .child(
+                div()
+                    .text_size(theme.text_size(TextSize::Xxl))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors.fg)
+                    .child(title),
+            );
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap_4()
+            .px(px(32.0))
+            .pt(px(24.0))
+            .pb(px(16.0))
+            .border_b_1()
+            .border_color(colors.border)
+            .child(title_block)
+            .when(narrow && toc_available, |header| {
+                header.child(
+                    IconButton::new("doc-toc-toggle", IconName::List)
+                        .variant(ButtonVariant::Ghost)
+                        .size(ControlSize::Sm)
+                        .tooltip("On this page")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_doc_toc_popup(window, cx);
+                        })),
+                )
+            });
+
+        let scroll = ScrollArea::new("docs-scroll")
+            .vertical()
+            .track_scroll(&self.doc_scroll)
+            .flex_1()
+            .min_h_0()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(860.0))
+                    .mx_auto()
+                    .px(px(32.0))
+                    .py(px(24.0))
+                    .child(content),
+            );
+        let body_area = div().relative().flex_1().min_h_0().flex().child(scroll);
+        let body_area = if narrow && self.doc_toc_open && toc_available {
+            let close_scrim = cx.entity().downgrade();
+            let close_heading = cx.entity().downgrade();
+            let popup_toc = build_toc("doc-toc-popup", &self.doc_sections, &outline);
+            body_area
+                .child(
+                    div()
+                        .id("doc-toc-scrim")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                            let _ = close_scrim
+                                .update(cx, |this, cx| this.close_doc_toc_popup(window, cx));
+                        }),
+                )
+                .child(
+                    div()
+                        .id("doc-toc-panel")
+                        .absolute()
+                        .top_0()
+                        .right(px(0.0))
+                        .h_full()
+                        .w(px(280.0))
+                        .flex()
+                        .flex_col()
+                        .bg(colors.overlay)
+                        .border_l_1()
+                        .border_color(colors.border)
+                        .shadow(theme.elevation(Elevation::Floating))
+                        .occlude()
+                        .track_focus(&self.doc_toc_focus)
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "escape"
+                                && !event.keystroke.modifiers.modified()
+                            {
+                                cx.stop_propagation();
+                                this.close_doc_toc_popup(window, cx);
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .h(px(44.0))
+                                .px(px(16.0))
+                                .border_b_1()
+                                .border_color(colors.border)
+                                .text_size(theme.text_size(TextSize::Sm))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("On this page"),
+                        )
+                        .child(
+                            ScrollArea::new("doc-toc-popup-scroll")
+                                .vertical()
+                                .flex_1()
+                                .min_h_0()
+                                .child(
+                                    div()
+                                        .p_2()
+                                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                            let _ = close_heading.update(cx, |this, cx| {
+                                                this.close_doc_toc_popup(window, cx)
+                                            });
+                                        })
+                                        .child(popup_toc),
+                                ),
+                        ),
+                )
+        } else {
+            body_area
+        };
 
         let main = div()
             .flex_1()
@@ -1883,48 +2879,40 @@ impl RenderizrApp {
             .flex()
             .flex_col()
             .bg(colors.bg)
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .px(px(32.0))
-                    .pt(px(24.0))
-                    .pb(px(16.0))
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .child(
-                        div()
-                            .text_size(theme.text_size(TextSize::Xs))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(colors.fg_subtle)
-                            .child(selected.scope_label.clone()),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme.text_size(TextSize::Xxl))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors.fg)
-                            .child(selected.title.clone()),
-                    ),
-            )
-            .child(
-                ScrollArea::new("docs-scroll")
-                    .vertical()
-                    .track_scroll(&self.doc_scroll)
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(860.0))
-                            .mx_auto()
-                            .px(px(32.0))
-                            .py(px(24.0))
-                            .child(content),
-                    ),
-            );
+            .child(header)
+            .child(body_area);
+
+        let right_rail = (wide && toc_available).then(|| {
+            let toc = build_toc("doc-toc-rail", &self.doc_sections, &outline);
+            div()
+                .w(px(240.0))
+                .flex_none()
+                .flex()
+                .flex_col()
+                .border_l_1()
+                .border_color(colors.border)
+                .bg(colors.bg)
+                .child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .h(px(44.0))
+                        .px(px(16.0))
+                        .border_b_1()
+                        .border_color(colors.border)
+                        .text_size(theme.text_size(TextSize::Sm))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("On this page"),
+                )
+                .child(
+                    ScrollArea::new("doc-toc-rail-scroll")
+                        .vertical()
+                        .flex_1()
+                        .min_h_0()
+                        .child(div().p_2().child(toc)),
+                )
+        });
 
         div()
             .size_full()
@@ -1932,14 +2920,17 @@ impl RenderizrApp {
             .min_h_0()
             .child(sidebar)
             .child(main)
+            .when_some(right_rail, |page, rail| page.child(rail))
             .into_any_element()
     }
 
     fn decisions_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(workspace) = &self.workspace else {
-            return div().into_any_element();
-        };
-        if workspace.decisions.is_empty() {
+        let workspace = self.workspace.as_ref();
+        let workspace_decisions: &[Decision] = workspace
+            .map(|workspace| workspace.decisions.as_slice())
+            .unwrap_or(&[]);
+        let project_adrs = self.project_snapshot.project_adrs();
+        if workspace_decisions.is_empty() && project_adrs.is_empty() {
             return div()
                 .size_full()
                 .flex()
@@ -1949,16 +2940,15 @@ impl RenderizrApp {
                     EmptyState::new(
                         "no-decisions",
                         IconName::GitBranch,
-                        "No decisions in this workspace",
+                        "No decisions in this project",
                     )
-                    .body("Decision records appear here when the workspace carries them."),
+                    .body("Decision records appear here from workspace.json and Markdown under an adr directory."),
                 )
                 .into_any_element();
         }
         let theme = cx.theme();
         let colors = theme.colors.clone();
-        let filtered: Vec<&Decision> = workspace
-            .decisions
+        let filtered: Vec<&Decision> = workspace_decisions
             .iter()
             .filter(|decision| {
                 self.decision_filter
@@ -1966,22 +2956,34 @@ impl RenderizrApp {
                     .is_none_or(|scope| decision.scope_key == scope)
             })
             .collect();
-        let selected = self
-            .selected_decision
-            .as_ref()
-            .and_then(|key| {
-                filtered
-                    .iter()
-                    .copied()
-                    .find(|decision| &decision.key == key)
-            })
-            .or_else(|| filtered.first().copied())
-            .unwrap_or(&workspace.decisions[0]);
-        let selected_key = selected.key.clone();
+        let selected_workspace = match &self.selected_decision {
+            Some(SelectedDecision::Workspace(key)) => filtered
+                .iter()
+                .copied()
+                .find(|decision| &decision.key == key),
+            _ => None,
+        };
+        let selected_project = match &self.selected_decision {
+            Some(SelectedDecision::Project(path)) => {
+                project_adrs.iter().copied().find(|adr| &adr.path == path)
+            }
+            _ => None,
+        };
+        let (selected_workspace, selected_project) =
+            if selected_workspace.is_some() || selected_project.is_some() {
+                (selected_workspace, selected_project)
+            } else if let Some(decision) = filtered.first().copied() {
+                (Some(decision), None)
+            } else {
+                (None, project_adrs.first().copied())
+            };
+        let selected_key = selected_workspace
+            .map(|decision| SelectedDecision::Workspace(decision.key.clone()))
+            .or_else(|| selected_project.map(|adr| SelectedDecision::Project(adr.path.clone())));
 
         let scopes: Vec<&str> = {
             let mut seen = Vec::new();
-            for decision in &workspace.decisions {
+            for decision in workspace_decisions {
                 if !seen.contains(&decision.scope_key.as_str()) {
                     seen.push(decision.scope_key.as_str());
                 }
@@ -1991,8 +2993,7 @@ impl RenderizrApp {
         let scope_choices: Vec<Choice> =
             std::iter::once(Choice::new("", "All documentation scopes"))
                 .chain(scopes.iter().map(|scope| {
-                    let label = workspace
-                        .decisions
+                    let label = workspace_decisions
                         .iter()
                         .find(|decision| decision.scope_key == *scope)
                         .map(|decision| decision.scope_label.clone())
@@ -2012,7 +3013,7 @@ impl RenderizrApp {
                 }))
         });
 
-        let rows: Vec<AnyElement> = filtered
+        let workspace_rows: Vec<AnyElement> = filtered
             .iter()
             .enumerate()
             .map(|(index, decision)| {
@@ -2022,7 +3023,7 @@ impl RenderizrApp {
                     format!("{}  {}", decision_number(&decision.number), decision.title),
                 )
                 .description(decision.scope_label.clone())
-                .selected(decision.key == selected_key)
+                .selected(selected_key == Some(SelectedDecision::Workspace(decision.key.clone())))
                 .trailing(
                     Badge::new(if decision.status.trim().is_empty() {
                         "Draft"
@@ -2033,11 +3034,64 @@ impl RenderizrApp {
                     .dot(),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.select_decision(key.clone(), cx);
+                    this.show_workspace_decision(key.clone(), cx);
                 }))
                 .into_any_element()
             })
             .collect();
+        let project_rows: Vec<AnyElement> = project_adrs
+            .iter()
+            .enumerate()
+            .map(|(index, adr)| {
+                let path = adr.path.clone();
+                let title = if adr.title.trim().is_empty() {
+                    Path::new(&adr.path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(&adr.path)
+                        .to_string()
+                } else {
+                    adr.title.clone()
+                };
+                let mut row = ListItem::new(("project-adr-row", index), title)
+                    .description(adr.path.clone())
+                    .selected(selected_key == Some(SelectedDecision::Project(adr.path.clone())))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.show_project_adr(path.clone(), cx);
+                    }));
+                if let Some(number) = &adr.adr_number {
+                    row = row.trailing(
+                        Badge::new(format!("ADR {}", decision_number(number))).tone(Tone::Neutral),
+                    );
+                }
+                row.into_any_element()
+            })
+            .collect();
+
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap_0p5()
+            .p_2()
+            .children(workspace_rows);
+        if !project_adrs.is_empty() {
+            let group_header = div()
+                .px(px(12.0))
+                .text_size(theme.text_size(TextSize::Xs))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(colors.fg_subtle)
+                .child("Project ADRs");
+            let group_header = if filtered.is_empty() {
+                group_header
+            } else {
+                group_header
+                    .mt_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(colors.border)
+            };
+            list = list.child(group_header).children(project_rows);
+        }
 
         let sidebar = div()
             .w(px(360.0))
@@ -2072,7 +3126,7 @@ impl RenderizrApp {
                                 div()
                                     .text_size(theme.text_size(TextSize::Xs))
                                     .text_color(colors.fg_subtle)
-                                    .child(filtered.len().to_string()),
+                                    .child((filtered.len() + project_adrs.len()).to_string()),
                             ),
                     )
                     .when_some(filter_control, |header, control| header.child(control)),
@@ -2082,19 +3136,117 @@ impl RenderizrApp {
                     .vertical()
                     .flex_1()
                     .min_h_0()
-                    .child(div().flex().flex_col().gap_0p5().p_2().children(rows)),
+                    .child(list),
             );
 
-        let base: Arc<std::path::Path> = workspace
-            .path
-            .parent()
-            .map(Arc::from)
-            .unwrap_or_else(|| Arc::from(std::path::Path::new(".")));
-        let body = without_leading_heading(&selected.content);
-        let content = MarkdownRenderer::new(format!("decision-markdown-{}", selected.key), body)
+        let project_dir = self
+            .project_dir
+            .as_deref()
+            .unwrap_or_else(|| Path::new("."));
+        let (badges, title, body, base, source_file, render_key): (
+            Option<AnyElement>,
+            String,
+            String,
+            Arc<Path>,
+            Option<PathBuf>,
+            String,
+        ) = if let Some(decision) = selected_workspace {
+            let workspace = workspace.expect("workspace decision requires a workspace");
+            let base: Arc<Path> = workspace
+                .path
+                .parent()
+                .map(Arc::from)
+                .unwrap_or_else(|| Arc::from(Path::new(".")));
+            let mut badge_row = div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    Badge::new(format!("ADR {}", decision_number(&decision.number)))
+                        .tone(Tone::Neutral),
+                )
+                .child(
+                    Badge::new(if decision.status.trim().is_empty() {
+                        "Draft"
+                    } else {
+                        decision.status.as_str()
+                    })
+                    .tone(status_tone(&decision.status))
+                    .dot(),
+                );
+            if !decision.date.trim().is_empty() {
+                badge_row = badge_row.child(
+                    div()
+                        .text_size(theme.text_size(TextSize::Sm))
+                        .text_color(colors.fg_subtle)
+                        .child(date_only(&decision.date)),
+                );
+            }
+            (
+                Some(badge_row.into_any_element()),
+                decision.title.clone(),
+                document::without_leading_heading(&decision.content),
+                base,
+                Some(workspace.path.clone()),
+                format!("workspace-{}", decision.key),
+            )
+        } else if let Some(adr) = selected_project {
+            let path = project_index::key_path(project_dir, &adr.path);
+            let base: Arc<Path> = path
+                .parent()
+                .map(Arc::from)
+                .unwrap_or_else(|| Arc::from(Path::new(".")));
+            match std::fs::read_to_string(&path) {
+                Ok(content) => {
+                    let (document_title, body) =
+                        document::project_document_parts(&content, &adr.path);
+                    let badges = adr.adr_number.as_ref().map(|number| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Badge::new(format!("ADR {}", decision_number(number)))
+                                    .tone(Tone::Neutral),
+                            )
+                            .into_any_element()
+                    });
+                    (
+                        badges,
+                        document_title,
+                        body,
+                        base,
+                        Some(path),
+                        format!("project-{}", adr.path),
+                    )
+                }
+                Err(error) => {
+                    return div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .p_8()
+                        .child(
+                            ErrorView::new(
+                                "project-adr-error",
+                                IconName::TriangleAlert,
+                                "Could not read project ADR",
+                            )
+                            .detail(format!("{}: {error}", path.display())),
+                        )
+                        .into_any_element();
+                }
+            }
+        } else {
+            return div().into_any_element();
+        };
+
+        let source_for_link = source_file.clone();
+        let content = MarkdownRenderer::new(format!("decision-markdown-{render_key}"), body)
             .base(base)
-            .on_link(cx.listener(|this, url, _, cx| {
-                this.open_markdown_link(url, cx);
+            .on_link(cx.listener(move |this, url, window, cx| {
+                this.open_markdown_link(url, source_for_link.clone(), window, cx);
             }));
 
         let main = div()
@@ -2115,39 +3267,13 @@ impl RenderizrApp {
                     .pb(px(16.0))
                     .border_b_1()
                     .border_color(colors.border)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Badge::new(format!("ADR {}", decision_number(&selected.number)))
-                                    .tone(Tone::Neutral),
-                            )
-                            .child(
-                                Badge::new(if selected.status.trim().is_empty() {
-                                    "Draft"
-                                } else {
-                                    selected.status.as_str()
-                                })
-                                .tone(status_tone(&selected.status))
-                                .dot(),
-                            )
-                            .when(!selected.date.trim().is_empty(), |row| {
-                                row.child(
-                                    div()
-                                        .text_size(theme.text_size(TextSize::Sm))
-                                        .text_color(colors.fg_subtle)
-                                        .child(date_only(&selected.date)),
-                                )
-                            }),
-                    )
+                    .when_some(badges, |header, badges| header.child(badges))
                     .child(
                         div()
                             .text_size(theme.text_size(TextSize::Xxl))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(colors.fg)
-                            .child(selected.title.clone()),
+                            .child(title),
                     ),
             )
             .child(
@@ -2368,14 +3494,19 @@ fn project_directory_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
-fn choose_initial_page(workspace: &LoadedWorkspace, requested: Option<AppPage>) -> AppPage {
-    let has_docs = !workspace.sections.is_empty();
-    let has_decisions = !workspace.decisions.is_empty();
+fn choose_initial_page(
+    workspace: &LoadedWorkspace,
+    requested: Option<AppPage>,
+    project_has_docs: bool,
+    project_has_decisions: bool,
+) -> AppPage {
+    let has_docs = !workspace.sections.is_empty() || project_has_docs;
+    let has_decisions = !workspace.decisions.is_empty() || project_has_decisions;
     match requested {
         Some(AppPage::Dashboard) => AppPage::Dashboard,
         Some(AppPage::Documentation) if has_docs => AppPage::Documentation,
         Some(AppPage::Decisions) if has_decisions => AppPage::Decisions,
-        Some(AppPage::Diagrams) => AppPage::Diagrams,
+        Some(AppPage::Diagrams) if !workspace.views.is_empty() => AppPage::Diagrams,
         Some(_) if !workspace.views.is_empty() => AppPage::Diagrams,
         Some(AppPage::Documentation) if has_decisions => AppPage::Decisions,
         _ if !workspace.views.is_empty() => AppPage::Diagrams,
@@ -2383,6 +3514,124 @@ fn choose_initial_page(workspace: &LoadedWorkspace, requested: Option<AppPage>) 
         _ if has_decisions => AppPage::Decisions,
         _ => AppPage::Diagrams,
     }
+}
+
+fn build_toc(
+    id: &'static str,
+    sections: &Entity<Sections>,
+    outline: &[(SharedString, SharedString, usize)],
+) -> TableOfContents {
+    let mut toc = TableOfContents::new(id, sections);
+    for (anchor, label, depth) in outline {
+        toc = toc.entry(anchor.clone(), label.clone(), *depth);
+    }
+    toc
+}
+
+fn heading_anchor_for_fragment(
+    outline: &[(SharedString, SharedString, usize)],
+    fragment: &str,
+) -> Option<SharedString> {
+    if let Some(ordinal) = fragment
+        .strip_prefix("heading-")
+        .and_then(|value| value.parse::<usize>().ok())
+        && let Some((anchor, ..)) = outline.get(ordinal)
+    {
+        return Some(anchor.clone());
+    }
+    let mut seen: Vec<(String, usize)> = Vec::new();
+    for (anchor, label, _) in outline {
+        let slug = heading_slug(label);
+        let count = match seen.iter_mut().find(|(value, _)| *value == slug) {
+            Some((_, count)) => {
+                let seen = *count;
+                *count += 1;
+                seen
+            }
+            None => {
+                seen.push((slug.clone(), 1));
+                0
+            }
+        };
+        let candidate = if count == 0 {
+            slug
+        } else {
+            format!("{slug}-{count}")
+        };
+        if candidate == fragment {
+            return Some(anchor.clone());
+        }
+    }
+    None
+}
+
+fn heading_slug(label: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for character in label.trim().chars().flat_map(char::to_lowercase) {
+        if character.is_alphanumeric() || character == '_' {
+            slug.push(character);
+            last_dash = false;
+        } else if character == '-' || character.is_whitespace() {
+            if !slug.is_empty() && !last_dash {
+                slug.push('-');
+                last_dash = true;
+            }
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    slug
+}
+
+fn quick_open_item_parts(item: &QuickOpenItem) -> (String, String, String, Tone) {
+    match item {
+        QuickOpenItem::File(file) => {
+            let name = Path::new(&file.path)
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(&file.path)
+                .to_string();
+            let (badge, tone) = match file.kind {
+                ProjectFileKind::File => ("File", Tone::Neutral),
+                ProjectFileKind::Workspace => ("Workspace", Tone::Info),
+                ProjectFileKind::Document => ("Document", Tone::Info),
+                ProjectFileKind::Adr => ("Project ADR", Tone::Info),
+            };
+            (name, file.path.clone(), badge.to_string(), tone)
+        }
+        QuickOpenItem::WorkspaceObject(object) => {
+            let (badge, tone) = match object.kind {
+                WorkspaceObjectKind::View => ("View", Tone::Info),
+                WorkspaceObjectKind::Documentation => ("Documentation", Tone::Info),
+                WorkspaceObjectKind::Decision => ("Decision", Tone::Info),
+            };
+            let description = if object.detail.trim().is_empty() {
+                object.workspace_path.clone()
+            } else {
+                format!("{} · {}", object.detail, object.workspace_path)
+            };
+            (object.title.clone(), description, badge.to_string(), tone)
+        }
+    }
+}
+
+fn open_file_externally(path: &Path, cx: &mut Context<RenderizrApp>) {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    cx.open_url(&file_url(&path));
+}
+
+fn file_url(path: &Path) -> String {
+    let mut url = String::from("file://");
+    for byte in path.to_string_lossy().as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'/' | b'-' | b'_' | b'.' | b'~') {
+            url.push(*byte as char);
+        } else {
+            url.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    url
 }
 
 fn image_view_page(
@@ -2549,11 +3798,27 @@ impl RenderizrApp {
             .on_action(cx.listener(Self::open_recent_project_action))
             .on_action(cx.listener(Self::open_recent_workspace_action))
             .on_action(cx.listener(Self::toggle_command_palette_action))
+            .on_action(cx.listener(Self::toggle_quick_open_action))
             .child(self.menu_bar(cx))
             .child(div().flex_1().min_h_0().child(content))
             .when(self.palette_open, |frame| {
                 frame.child(self.command_palette_overlay(cx))
             })
+            .when(self.quick_open_open, |frame| {
+                frame.child(self.quick_open_overlay(cx))
+            })
+            .when_some(
+                self.pending_toc_scroll.clone(),
+                |frame, (anchor, position)| {
+                    let toc = TableOfContents::new("doc-toc-proxy", &self.doc_sections)
+                        .entry(anchor, "x", 0);
+                    frame.child(
+                        anchored()
+                            .position(position)
+                            .child(div().w(px(200.0)).opacity(0.001).child(toc)),
+                    )
+                },
+            )
             .child(ToastViewport::new("toasts", &self.toaster))
             .into_any_element()
     }
@@ -2603,7 +3868,7 @@ impl Render for RenderizrApp {
             match self.page {
                 AppPage::Dashboard => self.dashboard_page(cx),
                 AppPage::Diagrams => self.diagrams_page(window, cx),
-                AppPage::Documentation => self.docs_page(cx),
+                AppPage::Documentation => self.docs_page(window, cx),
                 AppPage::Decisions => self.decisions_page(cx),
             }
         };
@@ -2634,22 +3899,6 @@ fn status_tone(status: &str) -> Tone {
         "proposed" | "draft" => Tone::Info,
         "rejected" | "deprecated" | "superseded" => Tone::Neutral,
         _ => Tone::Warning,
-    }
-}
-
-fn without_leading_heading(markdown: &str) -> String {
-    let trimmed = markdown.trim_start();
-    let Some((line, rest)) = trimmed.split_once('\n') else {
-        return if trimmed.starts_with("# ") {
-            String::new()
-        } else {
-            trimmed.to_string()
-        };
-    };
-    if line.starts_with("# ") && line.trim().len() > 2 {
-        rest.trim_start_matches('\n').to_string()
-    } else {
-        trimmed.to_string()
     }
 }
 
@@ -2714,5 +3963,40 @@ pub fn window_options(cx: &mut App) -> WindowOptions {
         }),
         window_min_size: Some(Size::new(px(960.0), px(620.0))),
         ..WindowOptions::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heading_fragments_match_slugs_and_duplicates() {
+        let outline: Vec<(SharedString, SharedString, usize)> = vec![
+            ("heading-0".into(), "Second section".into(), 1),
+            ("heading-1".into(), "Second section".into(), 1),
+            ("heading-2".into(), "API & Data".into(), 1),
+        ];
+        assert_eq!(
+            heading_anchor_for_fragment(&outline, "second-section"),
+            Some(SharedString::from("heading-0"))
+        );
+        assert_eq!(
+            heading_anchor_for_fragment(&outline, "second-section-1"),
+            Some(SharedString::from("heading-1"))
+        );
+        assert_eq!(
+            heading_anchor_for_fragment(&outline, "api-data"),
+            Some(SharedString::from("heading-2"))
+        );
+        assert_eq!(heading_anchor_for_fragment(&outline, "missing"), None);
+    }
+
+    #[test]
+    fn files_open_with_an_encoded_file_url() {
+        assert_eq!(
+            file_url(Path::new("/tmp/guide one.md")),
+            "file:///tmp/guide%20one.md"
+        );
     }
 }

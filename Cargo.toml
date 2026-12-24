@@ -23,7 +23,10 @@ ferrum-flow = { git = "https://github.com/akirak/ferrum-flow", branch = "renderi
 flate2 = "1"
 gpui = { package = "gpui-pre", version = "=0.3.10", features = ["font-kit", "wayland", "x11"] }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.10", features = ["font-kit", "wayland", "x11"] }
+ignore = "0.4"
 log = "0.4"
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
 toml = "0.8"
