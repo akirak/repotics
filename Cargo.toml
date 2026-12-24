@@ -28,3 +28,4 @@ gpui_platform = { package = "gpui-pre-platform", version = "=0.3.10", features =
 log = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
+toml = "0.8"

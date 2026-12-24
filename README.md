@@ -10,6 +10,16 @@ cargo run -- . --page docs --theme dark
 cargo run -- . --view Container-001 --edit
 ```
 
+## User settings
+
+Renderizr reads user settings from `$XDG_CONFIG_HOME/renderizr/config.toml` at startup, falling back to `$HOME/.config/renderizr/config.toml` when `XDG_CONFIG_HOME` is unset, empty or relative. Set the page theme with a top-level `theme` key:
+
+```toml
+theme = "dark"
+```
+
+`theme` accepts `light` or `dark`. The `--theme` flag overrides the file. A missing file uses the light default; an unreadable or invalid file logs a warning and uses the default. Unknown keys are rejected.
+
 ## Development
 
 The crate builds with Cargo; a Nix flake pins the toolchain and the native libraries GPUI needs on Linux.

@@ -10,7 +10,10 @@ use ely_gpui_component::{
 use gpui::AppContext as _;
 use gpui_platform::application;
 
-use renderizr::app::{AppPage, RenderizrApp, StartupOptions, bind_keys, window_options};
+use renderizr::{
+    app::{AppPage, RenderizrApp, StartupOptions, bind_keys, window_options},
+    config::{self, ThemeMode, UserSettings},
+};
 
 const USAGE: &str = "\
 Renderizr — native GPUI viewer for Structurizr workspaces
@@ -28,6 +31,7 @@ OPTIONS:
     -V, --version                             Print the version
 
 Without PROJECT_DIR, Renderizr opens the project wizard.
+Renderizr reads user settings from the XDG config home; --theme overrides the file.
 ";
 
 fn main() -> Result<()> {
@@ -41,7 +45,15 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let dark = parsed.theme == Some(true);
+    let settings = match config::load() {
+        Ok(settings) => settings,
+        Err(error) => {
+            log::warn!("Ignoring user settings: {error:#}");
+            eprintln!("renderizr: ignoring user settings: {error:#}");
+            UserSettings::default()
+        }
+    };
+    let dark = settings.effective_theme(parsed.theme).is_dark();
     let startup = StartupOptions {
         project: parsed.project,
         workspace: parsed.workspace,
@@ -79,7 +91,7 @@ struct ParsedArgs {
     page: Option<AppPage>,
     view: Option<String>,
     edit: bool,
-    theme: Option<bool>,
+    theme: Option<ThemeMode>,
     help: bool,
     version: bool,
 }
@@ -117,8 +129,8 @@ fn parse_args() -> Result<ParsedArgs> {
                     .next()
                     .with_context(|| format!("{arg} needs light or dark"))?;
                 parsed.theme = Some(match value.as_str() {
-                    "light" => false,
-                    "dark" => true,
+                    "light" => ThemeMode::Light,
+                    "dark" => ThemeMode::Dark,
                     other => bail!("Unknown theme {other}; use light or dark"),
                 });
             }

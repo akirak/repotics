@@ -90,7 +90,7 @@ impl AppPage {
     }
 }
 
-/// Command line choices applied when the window first opens.
+/// Startup choices applied when the window first opens.
 #[derive(Debug, Clone, Default)]
 pub struct StartupOptions {
     pub project: Option<PathBuf>,

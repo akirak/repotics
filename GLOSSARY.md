@@ -15,6 +15,10 @@ _Avoid_: folder
 **Workspace file**:
 A file holding one **Workspace**, either a `workspace.json` JSON file or a Structurizr DSL file (`*.dsl`).
 
+**User settings**:
+The per-user choices Renderizr reads at startup from a TOML file under XDG config home, such as the page theme. Every **Project** shares them.
+_Avoid_: preferences, user configuration (a **Workspace** carries its own `configuration` object)
+
 **Menu bar**:
 The application's top-level menus: the operating system's application menu bar on macOS, and a bar at the top of the window on Linux. It holds the **File menu**.
 _Avoid_: main menu, application menu (that is the macOS menu named for the application)
