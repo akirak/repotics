@@ -24,27 +24,35 @@ The per-user choices Renderizr reads at startup from a TOML file under XDG confi
 _Avoid_: preferences, user configuration (a **Workspace** carries its own `configuration` object)
 
 **Application command**:
-A user-invokable operation Renderizr offers under one stable title, with an optional **Shortcut** and rules for when the operation is available.
-_Avoid_: action, menu item (that is one place an application command appears)
+A user-invokable operation in Renderizr's command catalog, offered under one stable title, with an optional **Shortcut** and rules for when the operation is available. Every Application command has a place in the **Menu bar** and the **Command palette**: the Menu bar shows it disabled when unavailable, and the palette lists it when available. Operations outside the catalog, such as *Quit*, *About* and opening the **Command palette**, never appear in the Command palette.
+_Avoid_: action, menu item (that is one place an operation appears)
 
 **Command palette**:
-The surface that lists available **Application command**s filtered by title, shows each command's **Shortcut** when it has one, and invokes the selected command.
+The surface that lists available **Application command**s filtered by title, shows each command's **Shortcut** when it has one, and invokes the selected command. The **View menu**'s *Command palette* item opens it.
 _Avoid_: command completion interface, completion menu, command menu
+
+**About dialog**:
+The in-window dialog that *About* opens: Renderizr's name, version, description, license and copyright, with one *Close* action.
+_Avoid_: about box, about window, about panel
 
 **Quick open**:
 The surface that lists a **Project**'s files and the **View**s, documentation sections and decisions of its loaded **Workspace file**s filtered by a typed query, and opens the selected result. It is not the **Command palette**.
 _Avoid_: completion interface, command palette (that lists **Application command**s), file picker (that is the operating system's dialog)
 
 **Shortcut**:
-The key combination bound to an **Application command**.
+The key combination bound to an operation, whether an **Application command** or a menu operation such as *Quit*.
 _Avoid_: accelerator, keybinding, hotkey
 
+**Application menu**:
+The macOS **Menu bar**'s leading menu named Renderizr, holding *About Renderizr*, *Services* and *Quit Renderizr*. Linux has no application menu: *Quit* sits in the **File menu** and *About* in the **Help menu**.
+_Avoid_: main menu, app menu
+
 **Menu bar**:
-The application's top-level menus: the operating system's application menu bar on macOS, and a bar at the top of the window on Linux. It holds the **File menu**.
-_Avoid_: main menu, application menu (that is the macOS menu named for the application)
+The application's top-level menus: the operating system's menu bar on macOS, and a bar at the top of the window on Linux. Both hold the **File menu**, **Edit menu** and **View menu**; Linux adds the **Help menu**, and macOS starts with the **Application menu**.
+_Avoid_: main menu
 
 **File menu**:
-The **Menu bar**'s menu for project commands: *Open directory* and the **Recent menu**.
+The **Menu bar**'s menu for project commands: *Open directory*, **Quick open**, the **Recent menu**, *Save layout*, *Discard changes* and, on Linux, *Quit*. On macOS *Quit* sits in the **Application menu**.
 
 **Recent menu**:
 The **File menu**'s submenu that lists **Recent project**s and **Recent workspace file**s in separate sections, projects first.
@@ -57,6 +65,19 @@ _Avoid_: recent directory
 **Recent workspace file**:
 A **Workspace file** the author loaded before, paired with the **Project** directory it was opened under. Selecting it in the **Recent menu** opens that project and loads that workspace file.
 _Avoid_: recent workspace (that is the model), recent file
+
+**Edit menu**:
+The **Menu bar**'s menu for layout editing: *Undo*, *Redo*, *Edit layout*, *Done editing*, *Calculate layout*, the *Align* submenu and the *Distribute* submenu.
+
+**View menu**:
+The **Menu bar**'s menu for reader pages and tools: *Dashboard*, *Diagrams*, *Documentation*, *Decisions*, *Toggle theme* and *Command palette*.
+
+**Help menu**:
+The Linux **Menu bar**'s menu holding *About*. macOS puts *About* in the **Application menu** and has no Help menu.
+
+**Quit**:
+The menu operation that closes Renderizr, listed as *Quit Renderizr* in the macOS **Application menu** and *Quit* in the Linux **File menu**. The window close button follows the same unsaved-layout guard.
+_Avoid_: exit
 
 **Workspace scope**:
 The kind of workspace Structurizr records in `configuration.scope`. A landscape scoped workspace maps the people and software systems of an enterprise and holds no containers, and no documentation or decisions of a software system. A software system scoped workspace details one software system. An unscoped workspace sets no scope. Renderizr renders a lone workspace of any scope, or a set: one landscape scoped workspace, where the reader lands, and the software system scoped workspaces it maps.

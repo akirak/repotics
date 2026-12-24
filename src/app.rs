@@ -17,8 +17,8 @@ use ely_gpui_component::{
     forms::{Choice, Down, Enter, Input, InputEvent, Select, TextInput, Up},
     layout::ScrollArea,
     lists::ListItem,
-    menus::MenuBar,
     navigation::{Sections, TableOfContents},
+    overlays::Dialog,
     primitives::{Backdrop, Divider, FocusScope, Icon, IconName, Image as ElyImage, Severity},
     theme::{
         ActiveTheme, ControlSize, Elevation, IconSize, Mode, Radius, TextSize, Theme as ElyTheme,
@@ -30,17 +30,20 @@ use gpui::{
     Action, AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle, FontWeight,
     IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem, Modifiers, MouseButton, MouseDownEvent,
     ObjectFit, ParentElement, PathPromptOptions, PlatformInput, Render, SharedString, Size, Styled,
-    Subscription, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, anchored, div,
-    point, prelude::*, px, size,
+    Subscription, SystemMenuType, TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
+    anchored, div, point, prelude::*, px, size,
 };
+#[cfg(not(target_os = "macos"))]
+use gpui::{Role, WeakEntity};
 
 use crate::{
     command::{
         ApplicationCommand, COMMAND_PALETTE_SHORTCUT, OPEN_DIRECTORY_SHORTCUT, QUICK_OPEN_SHORTCUT,
-        filter_commands,
+        QUIT_SHORTCUT, filter_commands,
     },
     diagram::{self, AlignKind, DistributeKind},
     document,
+    menu::{self, MenuEntry, MenuPlatform},
     model::{Decision, DocSection, LoadedWorkspace, ResolvedView},
     project::{self, RecentProjects, RecentWorkspaces, WorkspaceKind},
     project_index::{
@@ -51,7 +54,13 @@ use crate::{
 
 actions!(
     renderizr,
-    [OpenDirectory, ToggleCommandPalette, ToggleQuickOpen]
+    [
+        OpenDirectory,
+        ToggleCommandPalette,
+        ToggleQuickOpen,
+        Quit,
+        ShowAbout
+    ]
 );
 
 const DOCS_RAIL_BREAKPOINT: f32 = 1160.0;
@@ -69,12 +78,19 @@ pub struct OpenRecentWorkspace {
     workspace: PathBuf,
 }
 
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = renderizr, no_json)]
+pub struct RunApplicationCommand {
+    command: ApplicationCommand,
+}
+
 /// Binds the application's shortcuts.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(OPEN_DIRECTORY_SHORTCUT, OpenDirectory, None),
         KeyBinding::new(COMMAND_PALETTE_SHORTCUT, ToggleCommandPalette, None),
         KeyBinding::new(QUICK_OPEN_SHORTCUT, ToggleQuickOpen, None),
+        KeyBinding::new(QUIT_SHORTCUT, Quit, None),
     ]);
 }
 
@@ -182,6 +198,9 @@ pub struct RenderizrApp {
     project_generation: u64,
     project_index_tasks: usize,
     index_warning_shown: bool,
+    about_open: bool,
+    about_generation: u64,
+    menus_dirty: bool,
     toaster: Entity<Toaster>,
 }
 
@@ -290,6 +309,9 @@ impl RenderizrApp {
             project_generation: 0,
             project_index_tasks: 0,
             index_warning_shown: false,
+            about_open: false,
+            about_generation: 0,
+            menus_dirty: false,
             toaster,
         };
         project_index::prune_application_orphans();
@@ -307,6 +329,12 @@ impl RenderizrApp {
             );
         }
         app.sync_menus(cx);
+        let view_for_close = cx.weak_entity();
+        window.on_window_should_close(cx, move |_window, cx| {
+            view_for_close
+                .update(cx, |this, cx| this.can_quit(cx))
+                .unwrap_or(true)
+        });
         app
     }
 
@@ -442,7 +470,6 @@ impl RenderizrApp {
                 {
                     log::warn!("Could not record recent workspace file: {error:#}");
                 }
-                self.sync_menus(cx);
                 self.workspace_is_dsl = kind == WorkspaceKind::Dsl;
                 let project_has_docs = self
                     .project_snapshot
@@ -488,6 +515,7 @@ impl RenderizrApp {
                 self.page = AppPage::Dashboard;
             }
         }
+        self.sync_menus(cx);
         cx.notify();
     }
 
@@ -499,7 +527,7 @@ impl RenderizrApp {
         self.project_index = match ProjectIndex::for_project(project) {
             Ok(index) => {
                 match index.load_snapshot() {
-                    Ok(snapshot) => self.apply_snapshot(snapshot),
+                    Ok(snapshot) => self.apply_snapshot(snapshot, cx),
                     Err(error) => self.warn_index_failure(&format!("{error:#}"), cx),
                 }
                 Some(index)
@@ -511,11 +539,12 @@ impl RenderizrApp {
         };
     }
 
-    fn apply_snapshot(&mut self, mut snapshot: ProjectSnapshot) {
+    fn apply_snapshot(&mut self, mut snapshot: ProjectSnapshot, cx: &mut Context<Self>) {
         if let Some(project) = self.project_dir.clone() {
             project_index::merge_session_objects(&mut snapshot, &project, &self.session_workspaces);
         }
         self.project_snapshot = snapshot;
+        self.sync_menus(cx);
     }
 
     fn start_project_refresh(&mut self, cx: &mut Context<Self>) {
@@ -547,7 +576,7 @@ impl RenderizrApp {
                     return;
                 }
                 this.project_index_tasks = this.project_index_tasks.saturating_sub(1);
-                this.apply_snapshot(snapshot);
+                this.apply_snapshot(snapshot, cx);
                 if let Some(error) = error {
                     this.warn_index_failure(&error, cx);
                 }
@@ -608,7 +637,7 @@ impl RenderizrApp {
                 }
                 this.project_index_tasks = this.project_index_tasks.saturating_sub(1);
                 match outcome {
-                    Ok(snapshot) => this.apply_snapshot(snapshot),
+                    Ok(snapshot) => this.apply_snapshot(snapshot, cx),
                     Err(error) => this.warn_index_failure(&format!("{error:#}"), cx),
                 }
                 cx.notify();
@@ -735,11 +764,7 @@ impl RenderizrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_overlays(window, cx);
-        if self.refuse_unsaved_edits(cx) {
-            return;
-        }
-        self.open_recent_project(action.path.clone(), window, cx);
+        self.open_recent_project_from_menu(action.path.clone(), window, cx);
     }
 
     fn open_recent_workspace_action(
@@ -748,11 +773,45 @@ impl RenderizrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_recent_workspace_from_menu(
+            action.project.clone(),
+            action.workspace.clone(),
+            window,
+            cx,
+        );
+    }
+
+    fn open_recent_project_from_menu(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.about_open {
+            return;
+        }
         self.close_overlays(window, cx);
         if self.refuse_unsaved_edits(cx) {
             return;
         }
-        self.open_recent_workspace(action.project.clone(), action.workspace.clone(), window, cx);
+        self.open_recent_project(path, window, cx);
+    }
+
+    fn open_recent_workspace_from_menu(
+        &mut self,
+        project: PathBuf,
+        workspace: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.about_open {
+            return;
+        }
+        self.close_overlays(window, cx);
+        if self.refuse_unsaved_edits(cx) {
+            return;
+        }
+        self.open_recent_workspace(project, workspace, window, cx);
     }
 
     fn is_application_command_available(&self, command: ApplicationCommand) -> bool {
@@ -804,6 +863,9 @@ impl RenderizrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.about_open {
+            return;
+        }
         match command {
             ApplicationCommand::AlignBottom => self.align_selected(AlignKind::Bottom, cx),
             ApplicationCommand::AlignHorizontalCenters => {
@@ -854,7 +916,26 @@ impl RenderizrApp {
         false
     }
 
-    fn menus(&self) -> Vec<Menu> {
+    fn recent_empty(&self) -> bool {
+        self.recent_projects.entries().is_empty() && self.recent_workspaces.entries().is_empty()
+    }
+
+    fn entry_available(&self, entry: &MenuEntry) -> bool {
+        match entry {
+            MenuEntry::Command(command) => self.is_application_command_available(*command),
+            MenuEntry::CommandPalette
+            | MenuEntry::Quit
+            | MenuEntry::About
+            | MenuEntry::Services => true,
+            MenuEntry::Recent => !self.recent_empty(),
+            MenuEntry::Separator => false,
+            MenuEntry::Submenu { items, .. } => {
+                items.iter().any(|entry| self.entry_available(entry))
+            }
+        }
+    }
+
+    fn gpui_recent_menu(&self) -> Menu {
         let mut recent_items = Vec::new();
         for path in self.recent_projects.entries() {
             recent_items.push(MenuItem::action(
@@ -878,20 +959,256 @@ impl RenderizrApp {
             }
         }
         let recent_empty = recent_items.is_empty();
-        let recent_menu = Menu::new("Recent")
+        Menu::new("Recent")
             .items(recent_items)
-            .disabled(recent_empty);
-        vec![Menu::new("File").items([
-            MenuItem::action(ApplicationCommand::OpenDirectory.title(), OpenDirectory),
-            MenuItem::submenu(recent_menu),
-        ])]
+            .disabled(recent_empty)
     }
 
-    fn sync_menus(&self, cx: &mut Context<Self>) {
-        cx.set_menus(self.menus());
+    fn gpui_menus(&self) -> Vec<Menu> {
+        let platform = MenuPlatform::current();
+        menu::menus(platform)
+            .into_iter()
+            .map(|app_menu| {
+                Menu::new(app_menu.title).items(
+                    app_menu
+                        .items
+                        .iter()
+                        .map(|entry| self.gpui_menu_item(entry, platform)),
+                )
+            })
+            .collect()
+    }
+
+    fn gpui_menu_item(&self, entry: &MenuEntry, platform: MenuPlatform) -> MenuItem {
+        match entry {
+            MenuEntry::Command(command) => {
+                let label = command.title();
+                let disabled = !self.is_application_command_available(*command);
+                let item = match command {
+                    ApplicationCommand::OpenDirectory => MenuItem::action(label, OpenDirectory),
+                    ApplicationCommand::QuickOpen => MenuItem::action(label, ToggleQuickOpen),
+                    _ => MenuItem::action(label, RunApplicationCommand { command: *command }),
+                };
+                item.disabled(disabled)
+            }
+            MenuEntry::CommandPalette => MenuItem::action("Command palette", ToggleCommandPalette),
+            MenuEntry::Quit => MenuItem::action(menu::quit_title(platform), Quit),
+            MenuEntry::About => MenuItem::action(menu::about_title(platform), ShowAbout),
+            MenuEntry::Recent => {
+                MenuItem::submenu(self.gpui_recent_menu()).disabled(self.recent_empty())
+            }
+            MenuEntry::Services => MenuItem::os_submenu("Services", SystemMenuType::Services),
+            MenuEntry::Separator => MenuItem::separator(),
+            MenuEntry::Submenu { title, items } => {
+                let disabled = !items.iter().any(|entry| self.entry_available(entry));
+                MenuItem::submenu(
+                    Menu::new(*title).items(
+                        items
+                            .iter()
+                            .map(|entry| self.gpui_menu_item(entry, platform)),
+                    ),
+                )
+                .disabled(disabled)
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn ely_recent_menu(&self, view: WeakEntity<Self>) -> ely_gpui_component::menus::Menu {
+        use ely_gpui_component::menus::{Menu as ElyMenu, MenuItem as ElyMenuItem};
+
+        let projects = self.recent_projects.entries();
+        let workspaces = self.recent_workspaces.entries();
+        let mut menu = ElyMenu::new();
+        for path in projects {
+            let path_for_open = path.clone();
+            let label = path.to_string_lossy().into_owned();
+            let view = view.clone();
+            menu = menu.item(ElyMenuItem::new(label).on_click(move |window, cx| {
+                view.update(cx, |this, cx| {
+                    this.open_recent_project_from_menu(path_for_open.clone(), window, cx)
+                })
+                .ok();
+            }));
+        }
+        if !projects.is_empty() && !workspaces.is_empty() {
+            menu = menu.separator();
+        }
+        for entry in workspaces {
+            let project = entry.project().to_path_buf();
+            let workspace = entry.workspace().to_path_buf();
+            let label = entry.workspace().to_string_lossy().into_owned();
+            let view = view.clone();
+            menu = menu.item(ElyMenuItem::new(label).on_click(move |window, cx| {
+                let project = project.clone();
+                let workspace = workspace.clone();
+                view.update(cx, |this, cx| {
+                    this.open_recent_workspace_from_menu(project, workspace, window, cx)
+                })
+                .ok();
+            }));
+        }
+        menu
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn ely_menu(
+        &self,
+        entries: &[MenuEntry],
+        platform: MenuPlatform,
+        view: &WeakEntity<Self>,
+    ) -> ely_gpui_component::menus::Menu {
+        use ely_gpui_component::menus::Menu as ElyMenu;
+
+        let mut menu = ElyMenu::new();
+        for entry in entries {
+            if matches!(entry, MenuEntry::Separator) {
+                menu = menu.separator();
+            } else {
+                menu = menu.item(self.ely_menu_item(entry, platform, view));
+            }
+        }
+        menu
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn ely_menu_item(
+        &self,
+        entry: &MenuEntry,
+        platform: MenuPlatform,
+        view: &WeakEntity<Self>,
+    ) -> ely_gpui_component::menus::MenuItem {
+        use ely_gpui_component::menus::MenuItem as ElyMenuItem;
+
+        match entry {
+            MenuEntry::Command(command) => {
+                let available = self.is_application_command_available(*command);
+                let mut item = ElyMenuItem::new(command.title()).disabled(!available);
+                if let Some(shortcut) = command.shortcut() {
+                    item = item.keys(shortcut);
+                }
+                let command = *command;
+                let view = view.clone();
+                item.on_click(move |window, cx| {
+                    view.update(cx, |this, cx| this.invoke_menu_command(command, window, cx))
+                        .ok();
+                })
+            }
+            MenuEntry::CommandPalette => {
+                let view = view.clone();
+                ElyMenuItem::new("Command palette")
+                    .keys(COMMAND_PALETTE_SHORTCUT)
+                    .on_click(move |window, cx| {
+                        view.update(cx, |this, cx| this.toggle_command_palette(window, cx))
+                            .ok();
+                    })
+            }
+            MenuEntry::Quit => {
+                let view = view.clone();
+                ElyMenuItem::new(menu::quit_title(platform))
+                    .keys(QUIT_SHORTCUT)
+                    .on_click(move |_window, cx| {
+                        view.update(cx, |this, cx| this.quit_application(cx)).ok();
+                    })
+            }
+            MenuEntry::About => {
+                let view = view.clone();
+                ElyMenuItem::new(menu::about_title(platform)).on_click(move |window, cx| {
+                    view.update(cx, |this, cx| this.open_about_dialog(window, cx))
+                        .ok();
+                })
+            }
+            MenuEntry::Recent => {
+                let submenu = self.ely_recent_menu(view.clone());
+                ElyMenuItem::submenu("Recent", submenu).disabled(self.recent_empty())
+            }
+            MenuEntry::Services => ElyMenuItem::new("Services").disabled(true),
+            MenuEntry::Separator => ElyMenuItem::new("").disabled(true),
+            MenuEntry::Submenu { title, items } => {
+                let disabled = !items.iter().any(|entry| self.entry_available(entry));
+                let submenu = self.ely_menu(items, platform, view);
+                ElyMenuItem::submenu(*title, submenu).disabled(disabled)
+            }
+        }
+    }
+
+    fn sync_menus(&mut self, cx: &mut Context<Self>) {
+        cx.set_menus(self.gpui_menus());
+        self.menus_dirty = self.dirty.load(Ordering::Relaxed);
+    }
+
+    fn sync_menus_on_dirty_change(&mut self, cx: &mut Context<Self>) {
+        if self.menus_dirty != self.dirty.load(Ordering::Relaxed) {
+            self.sync_menus(cx);
+        }
+    }
+
+    fn invoke_menu_command(
+        &mut self,
+        command: ApplicationCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.about_open || !self.is_application_command_available(command) {
+            return;
+        }
+        self.close_overlays(window, cx);
+        self.run_application_command(command, window, cx);
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn run_application_command_action(
+        &mut self,
+        action: &RunApplicationCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.invoke_menu_command(action.command, window, cx);
+    }
+
+    fn quit_action(&mut self, _: &Quit, _window: &mut Window, cx: &mut Context<Self>) {
+        self.quit_application(cx);
+    }
+
+    fn show_about_action(&mut self, _: &ShowAbout, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_about_dialog(window, cx);
+    }
+
+    fn can_quit(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.edit_mode && self.dirty.load(Ordering::Relaxed) {
+            self.notify(
+                "Save or discard layout changes before quitting.",
+                Severity::Warning,
+                cx,
+            );
+            cx.notify();
+            false
+        } else {
+            true
+        }
+    }
+
+    fn quit_application(&mut self, cx: &mut Context<Self>) {
+        if self.can_quit(cx) {
+            cx.quit();
+        }
+    }
+
+    fn open_about_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.about_open {
+            return;
+        }
+        self.close_overlays(window, cx);
+        self.about_generation = self.about_generation.wrapping_add(1);
+        self.about_open = true;
+        cx.notify();
     }
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.about_open {
+            return;
+        }
         if self.quick_open_open {
             self.close_quick_open(window, cx);
         }
@@ -928,6 +1245,13 @@ impl RenderizrApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.toggle_command_palette(window, cx);
+    }
+
+    fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.about_open {
+            return;
+        }
         if self.palette_open {
             self.close_command_palette(window, cx);
         } else {
@@ -1120,7 +1444,7 @@ impl RenderizrApp {
     }
 
     fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.project_dir.is_none() {
+        if self.about_open || self.project_dir.is_none() {
             return;
         }
         if self.palette_open {
@@ -1452,28 +1776,93 @@ impl RenderizrApp {
             .into_any_element()
     }
 
+    fn about_dialog_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        Dialog::new(
+            ("about-dialog", self.about_generation),
+            "About Renderizr",
+            move |_window, cx| {
+                view.update(cx, |this, cx| {
+                    this.about_open = false;
+                    cx.notify();
+                })
+                .ok();
+            },
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child("Renderizr"))
+                .child(format!("Version {}", env!("CARGO_PKG_VERSION"))),
+        )
+        .child(env!("CARGO_PKG_DESCRIPTION"))
+        .child(format!("License: {}", env!("CARGO_PKG_LICENSE")))
+        .child("© 2024–2026 Monks Tech Services")
+        .action(|close| {
+            Button::new("about-close", "Close")
+                .variant(ButtonVariant::Primary)
+                .on_click(move |_, window, cx| close(window, cx))
+        })
+        .into_any_element()
+    }
+
     #[cfg(target_os = "macos")]
-    fn menu_bar(&self, _cx: &mut Context<Self>) -> AnyElement {
+    fn menu_bar(&self, _window: &mut Window, _cx: &mut Context<Self>) -> AnyElement {
         div().into_any_element()
     }
 
+    // ely's MenuBar drops the disabled flag from GPUI menu items, so the in-window bar
+    // builds its rows from ely's Menu model to keep unavailable commands disabled.
     #[cfg(not(target_os = "macos"))]
-    fn menu_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(menus) = cx.get_menus() else {
-            return div().into_any_element();
-        };
+    fn menu_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        div()
+        let border = theme.colors.border;
+        let bg = theme.colors.bg;
+        let hover = theme.colors.hover;
+        let height = theme.control_height(ControlSize::Sm);
+        let text_size = theme.text_size(TextSize::Sm);
+        let radius = theme.radius(Radius::Md);
+        let view = cx.weak_entity();
+        let platform = MenuPlatform::Linux;
+        let mut bar = div()
             .flex_none()
             .flex()
             .items_center()
             .px(px(6.0))
             .py(px(2.0))
             .border_b_1()
-            .border_color(theme.colors.border)
-            .bg(theme.colors.bg)
-            .child(MenuBar::new("menu-bar", menus))
-            .into_any_element()
+            .border_color(border)
+            .bg(bg);
+        for (ix, menu) in menu::menus(platform).into_iter().enumerate() {
+            let ely_menu = self.ely_menu(&menu.items, platform, &view);
+            let title = menu.title;
+            let menu_under = ely_gpui_component::menus::menu_under(
+                ("menu-title", ix).into(),
+                &ely_menu,
+                |click| {
+                    div()
+                        .id(("menu-head", ix))
+                        .role(Role::MenuItem)
+                        .aria_label(title)
+                        .flex()
+                        .items_center()
+                        .h(height)
+                        .px_2()
+                        .rounded(radius)
+                        .text_size(text_size)
+                        .hover(|style| style.bg(hover))
+                        .on_click(move |event, window, cx| click(event, window, cx))
+                        .child(title)
+                        .into_any_element()
+                },
+                window,
+                cx,
+            );
+            bar = bar.child(menu_under);
+        }
+        bar.into_any_element()
     }
 
     fn choose_project_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1546,6 +1935,7 @@ impl RenderizrApp {
             self.resolved_view = None;
             self.canvas = None;
             self.canvas_subscription = None;
+            self.sync_menus(cx);
             return;
         };
         let Some(mut resolved) = workspace.resolve_view(&key, self.dark) else {
@@ -1553,6 +1943,7 @@ impl RenderizrApp {
             self.resolved_view = None;
             self.canvas = None;
             self.canvas_subscription = None;
+            self.sync_menus(cx);
             return;
         };
         if let Some(positions) = &positions {
@@ -1572,6 +1963,7 @@ impl RenderizrApp {
         if resolved.image.is_some() || resolved.elements.is_empty() {
             self.canvas = None;
             self.resolved_view = Some(resolved);
+            self.sync_menus(cx);
             return;
         }
 
@@ -1581,10 +1973,14 @@ impl RenderizrApp {
         let canvas = cx.new(|ctx| {
             diagram::create_canvas(&resolved_for_canvas, edit, dark, dirty, window, ctx)
         });
-        let subscription = cx.observe(&canvas, |_, _, cx| cx.notify());
+        let subscription = cx.observe(&canvas, |this, _, cx| {
+            this.sync_menus_on_dirty_change(cx);
+            cx.notify();
+        });
         self.canvas = Some(canvas);
         self.canvas_subscription = Some(subscription);
         self.resolved_view = Some(resolved);
+        self.sync_menus(cx);
     }
 
     fn has_documentation(&self) -> bool {
@@ -1640,6 +2036,7 @@ impl RenderizrApp {
             let key = self.current_view.clone();
             self.load_view(key, false, None, window, cx);
         }
+        self.sync_menus(cx);
         cx.notify();
     }
 
@@ -1707,6 +2104,7 @@ impl RenderizrApp {
             Ok(()) => {
                 self.dirty.store(false, Ordering::Relaxed);
                 self.resolved_view = workspace.resolve_view(&key, self.dark);
+                self.sync_menus(cx);
                 self.notify("Layout saved to workspace.json", Severity::Success, cx);
             }
             Err(error) => self.notify(
@@ -1733,6 +2131,7 @@ impl RenderizrApp {
                 self.dirty.store(true, Ordering::Relaxed);
             }
         }
+        self.sync_menus(cx);
         cx.notify();
     }
 
@@ -1749,6 +2148,7 @@ impl RenderizrApp {
         self.page = AppPage::Documentation;
         self.selected_document = Some(SelectedDocument::Workspace(key));
         self.reset_doc_scroll(cx);
+        self.sync_menus(cx);
         cx.notify();
     }
 
@@ -1756,6 +2156,7 @@ impl RenderizrApp {
         self.page = AppPage::Documentation;
         self.selected_document = Some(SelectedDocument::Project(path));
         self.reset_doc_scroll(cx);
+        self.sync_menus(cx);
         cx.notify();
     }
 
@@ -1764,6 +2165,7 @@ impl RenderizrApp {
         self.selected_decision = Some(SelectedDecision::Workspace(key));
         self.decision_scroll.set_offset(point(px(0.0), px(0.0)));
         self.doc_toc_open = false;
+        self.sync_menus(cx);
         cx.notify();
     }
 
@@ -1772,6 +2174,7 @@ impl RenderizrApp {
         self.selected_decision = Some(SelectedDecision::Project(path));
         self.decision_scroll.set_offset(point(px(0.0), px(0.0)));
         self.doc_toc_open = false;
+        self.sync_menus(cx);
         cx.notify();
     }
 
@@ -2000,6 +2403,8 @@ impl RenderizrApp {
                 diagram::align_selection(canvas, cx, kind);
             });
             self.dirty.store(true, Ordering::Relaxed);
+            self.sync_menus(cx);
+            cx.notify();
         }
     }
 
@@ -2009,6 +2414,8 @@ impl RenderizrApp {
                 diagram::distribute_selection(canvas, cx, kind);
             });
             self.dirty.store(true, Ordering::Relaxed);
+            self.sync_menus(cx);
+            cx.notify();
         }
     }
 
@@ -2021,12 +2428,16 @@ impl RenderizrApp {
             diagram::calculate_layout(canvas, cx, &view);
         });
         self.dirty.store(true, Ordering::Relaxed);
+        self.sync_menus(cx);
+        cx.notify();
     }
 
     fn undo(&mut self, cx: &mut Context<Self>) {
         if let Some(canvas) = &self.canvas {
             canvas.update(cx, diagram::undo);
             self.dirty.store(true, Ordering::Relaxed);
+            self.sync_menus(cx);
+            cx.notify();
         }
     }
 
@@ -2034,6 +2445,8 @@ impl RenderizrApp {
         if let Some(canvas) = &self.canvas {
             canvas.update(cx, diagram::redo);
             self.dirty.store(true, Ordering::Relaxed);
+            self.sync_menus(cx);
+            cx.notify();
         }
     }
 
@@ -3782,7 +4195,12 @@ fn image_view_page(
 }
 
 impl RenderizrApp {
-    fn window_frame(&self, content: AnyElement, cx: &mut Context<Self>) -> AnyElement {
+    fn window_frame(
+        &self,
+        content: AnyElement,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         div()
             .id("renderizr-root")
@@ -3794,18 +4212,24 @@ impl RenderizrApp {
             .font_family(theme.font_family.clone())
             .text_size(theme.text_size(TextSize::Base))
             .track_focus(&self.root_focus)
+            .on_action(cx.listener(Self::run_application_command_action))
             .on_action(cx.listener(Self::open_directory_action))
             .on_action(cx.listener(Self::open_recent_project_action))
             .on_action(cx.listener(Self::open_recent_workspace_action))
             .on_action(cx.listener(Self::toggle_command_palette_action))
             .on_action(cx.listener(Self::toggle_quick_open_action))
-            .child(self.menu_bar(cx))
+            .on_action(cx.listener(Self::quit_action))
+            .on_action(cx.listener(Self::show_about_action))
+            .child(self.menu_bar(window, cx))
             .child(div().flex_1().min_h_0().child(content))
             .when(self.palette_open, |frame| {
                 frame.child(self.command_palette_overlay(cx))
             })
             .when(self.quick_open_open, |frame| {
                 frame.child(self.quick_open_overlay(cx))
+            })
+            .when(self.about_open, |frame| {
+                frame.child(self.about_dialog_overlay(cx))
             })
             .when_some(
                 self.pending_toc_scroll.clone(),
@@ -3842,11 +4266,11 @@ impl Render for RenderizrApp {
                     .detail(error),
                 )
                 .into_any_element();
-            return self.window_frame(content, cx);
+            return self.window_frame(content, window, cx);
         }
         if self.project_dir.is_none() {
             let body = self.wizard_page(cx);
-            return self.window_frame(body, cx);
+            return self.window_frame(body, window, cx);
         }
         let body = if let Some(error) = &self.load_error {
             div()
@@ -3880,7 +4304,7 @@ impl Render for RenderizrApp {
             .child(self.header(cx))
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element();
-        self.window_frame(content, cx)
+        self.window_frame(content, window, cx)
     }
 }
 

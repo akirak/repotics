@@ -6,6 +6,7 @@ pub mod config;
 pub mod diagram;
 mod document;
 pub mod layout;
+mod menu;
 pub mod model;
 pub mod project;
 mod project_index;

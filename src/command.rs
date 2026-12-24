@@ -17,7 +17,12 @@ pub(crate) const QUICK_OPEN_SHORTCUT: &str = "cmd-p";
 #[cfg(not(target_os = "macos"))]
 pub(crate) const QUICK_OPEN_SHORTCUT: &str = "ctrl-p";
 
-/// A user-invokable operation with one stable title.
+#[cfg(target_os = "macos")]
+pub(crate) const QUIT_SHORTCUT: &str = "cmd-q";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const QUIT_SHORTCUT: &str = "ctrl-q";
+
+/// A user-invokable operation in the command catalog, with one stable title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ApplicationCommand {
     AlignBottom,

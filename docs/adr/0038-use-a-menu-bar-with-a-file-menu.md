@@ -4,7 +4,9 @@ Date: 2026-12-24
 
 ## Status
 
-Accepted
+Amended
+
+Amended by [42. Add desktop menus to the menu bar](0042-add-desktop-menus-to-the-menu-bar.md): the Menu bar holds more menus, with platform-specific definitions, and Quit and About are menu-only operations.
 
 ## Context
 
