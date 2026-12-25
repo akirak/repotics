@@ -91,32 +91,48 @@
               };
           };
 
-          packages = {
-            default = craneLib.buildPackage (
-              commonArgs
-              // {
-                cargoArtifacts = craneLib.buildDepsOnly commonArgs;
-              }
-            );
-
-            docs =
-              let
-                docsSrc = lib.fileset.toSource {
-                  root = ./docs;
-                  fileset = lib.fileset.unions [
-                    ./docs/book.toml
-                    ./docs/src
+          packages =
+            let
+              desktopItem = pkgs.makeDesktopItem {
+                name = "repotics";
+                desktopName = "Repotics";
+                comment = "Bring engineering principles to indie projects";
+                exec = "repotics";
+                categories = [ "Development" ];
+                terminal = false;
+                startupNotify = true;
+              };
+            in
+            {
+              default = craneLib.buildPackage (
+                commonArgs
+                // {
+                  cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+                  nativeBuildInputs = commonArgs.nativeBuildInputs ++ [
+                    pkgs.copyDesktopItems
                   ];
-                };
-              in
-              pkgs.runCommand "repotics-docs"
-                {
-                  nativeBuildInputs = [ pkgs.mdbook ];
+                  desktopItems = [ desktopItem ];
                 }
-                ''
-                  mdbook build ${docsSrc} --dest-dir "$out"
-                '';
-          };
+              );
+
+              docs =
+                let
+                  docsSrc = lib.fileset.toSource {
+                    root = ./docs;
+                    fileset = lib.fileset.unions [
+                      ./docs/book.toml
+                      ./docs/src
+                    ];
+                  };
+                in
+                pkgs.runCommand "repotics-docs"
+                  {
+                    nativeBuildInputs = [ pkgs.mdbook ];
+                  }
+                  ''
+                    mdbook build ${docsSrc} --dest-dir "$out"
+                  '';
+            };
 
           devShells.default = craneLib.devShell {
             inputsFrom = [ config.packages.default ];
