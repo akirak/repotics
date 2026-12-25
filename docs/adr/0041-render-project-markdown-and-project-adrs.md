@@ -8,6 +8,7 @@ Amended
 
 Amended by [46. Rename Decisions to ADRs and prefer workspace ADRs](0046-rename-decisions-to-adrs-and-prefer-workspace-adrs.md): the ADRs page shows workspace ADRs when the loaded workspace carries any, otherwise Project ADRs, and drops the separate Project ADRs group.
 Amended by [47. Select documentation locations with TreeSelect and remember per-project recent documents](0047-select-documentation-locations-with-tree-select-and-recent-documents.md): the Documentation sidebar replaces the flat Project files group with a location TreeSelect and per-project Recently visited history.
+Amended by [49. Browse workspace and Project ADRs inside Documentation](0049-browse-workspace-and-project-adrs-inside-documentation.md): Project ADRs use the project-root `docs/adr/` convention, render inside Documentation with document headers and front matter metadata, and omit the table of contents.
 
 Amends [36. Open a project before a workspace](0036-open-a-project-before-a-workspace.md): Project documents and Project ADRs appear without a selected workspace.
 

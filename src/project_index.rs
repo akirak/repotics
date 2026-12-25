@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{document, model::LoadedWorkspace, project};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const CACHE_DIRECTORY: &str = "project-cache";
 const FORCED_SKIPPED_DIRECTORIES: &[&str] = &["target", "node_modules", ".git"];
 
@@ -123,6 +123,14 @@ impl ProjectSnapshot {
         self.files
             .iter()
             .filter(|file| file.kind == ProjectFileKind::Document)
+            .collect()
+    }
+
+    /// Project documents and Project ADRs, in project-relative path order.
+    pub fn project_markdown_files(&self) -> Vec<&ProjectFile> {
+        self.files
+            .iter()
+            .filter(|file| matches!(file.kind, ProjectFileKind::Document | ProjectFileKind::Adr))
             .collect()
     }
 
@@ -423,7 +431,7 @@ fn rebuild_schema(connection: &mut Connection, project: &Path) -> Result<()> {
              source_modified_ns INTEGER NOT NULL,
              PRIMARY KEY (workspace_path, kind, object_key)
          );
-         PRAGMA user_version = 1;",
+         PRAGMA user_version = 2;",
     )?;
     connection.execute(
         "INSERT INTO metadata (key, value) VALUES ('project_path', ?1)",
@@ -536,7 +544,7 @@ fn refresh_files(connection: &mut Connection, project: &Path) -> Result<()> {
                 ProjectFileKind::Document | ProjectFileKind::Adr
             ) =>
             {
-                read_markdown_metadata(&discovered.absolute, &discovered.path)
+                read_markdown_metadata(&discovered.absolute, &discovered.path, discovered.kind)
             }
             None => (String::new(), None),
         };
@@ -745,10 +753,26 @@ fn sort_workspace_objects(objects: &mut [WorkspaceObject]) {
     });
 }
 
-fn read_markdown_metadata(path: &Path, filename: &str) -> (String, Option<String>) {
+fn read_markdown_metadata(
+    path: &Path,
+    filename: &str,
+    kind: ProjectFileKind,
+) -> (String, Option<String>) {
     let content = fs::read_to_string(path).unwrap_or_default();
-    let (title, _) = document::project_document_parts(&content, filename);
-    (title, document::adr_number(filename))
+    let parts = document::parse_document(&content, None, filename);
+    let adr_number = (kind == ProjectFileKind::Adr)
+        .then(|| {
+            parts
+                .front_matter
+                .adr
+                .as_deref()
+                .map(str::trim)
+                .filter(|number| !number.is_empty())
+                .map(str::to_string)
+                .or_else(|| document::adr_number(filename))
+        })
+        .flatten();
+    (parts.title, adr_number)
 }
 
 /// Discovers filtered project files and reads metadata without touching SQLite.
@@ -760,7 +784,7 @@ pub fn scan_project_snapshot(project: &Path) -> ProjectSnapshot {
                 discovered.kind,
                 ProjectFileKind::Document | ProjectFileKind::Adr
             ) {
-                read_markdown_metadata(&discovered.absolute, &discovered.path)
+                read_markdown_metadata(&discovered.absolute, &discovered.path, discovered.kind)
             } else {
                 (String::new(), None)
             };
@@ -865,16 +889,21 @@ fn is_markdown_path(path: &Path) -> bool {
 }
 
 fn is_adr_path(path_key: &str) -> bool {
-    Path::new(path_key)
-        .parent()
-        .into_iter()
-        .flat_map(Path::components)
-        .any(|component| {
-            component
-                .as_os_str()
-                .to_str()
-                .is_some_and(|name| name.eq_ignore_ascii_case("adr"))
-        })
+    let mut components = Path::new(path_key).components();
+    let docs = match components.next() {
+        Some(Component::Normal(name)) => name,
+        _ => return false,
+    };
+    let adr = match components.next() {
+        Some(Component::Normal(name)) => name,
+        _ => return false,
+    };
+    docs.to_str()
+        .is_some_and(|name| name.eq_ignore_ascii_case("docs"))
+        && adr
+            .to_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case("adr"))
+        && components.next().is_some()
 }
 
 /// A project-relative `/`-separated key, or an absolute path when outside the project.
@@ -981,8 +1010,14 @@ mod tests {
         write(&root.join("ignored/skip.md"), "# Ignored\n");
         write(&root.join("notes.tmp"), "tmp");
         write(&root.join("important.tmp"), "kept? hidden test no");
-        write(&root.join("docs/adr/0002-second.md"), "# Second\n");
+        write(
+            &root.join("docs/adr/0002-second.md"),
+            "---\ntitle: Front second\nadr: 7\n---\n# Second\n",
+        );
+        write(&root.join("Docs/ADR/0003-third.md"), "# Third\n");
         write(&root.join("ADR/0001-first.MD"), "# First\n");
+        write(&root.join("docs/adr/nested/0001-nested.md"), "# Nested\n");
+        write(&root.join("notes/adr/0004-other.md"), "# Other\n");
         write(&root.join("target/out.md"), "# Target\n");
         write(&root.join("node_modules/pkg/readme.md"), "# Node\n");
         write(&root.join("workspace.json"), "{}");
@@ -998,7 +1033,10 @@ mod tests {
         assert!(paths.contains(&"README.md"));
         assert!(paths.contains(&"important.tmp"));
         assert!(paths.contains(&"docs/adr/0002-second.md"));
+        assert!(paths.contains(&"Docs/ADR/0003-third.md"));
         assert!(paths.contains(&"ADR/0001-first.MD"));
+        assert!(paths.contains(&"docs/adr/nested/0001-nested.md"));
+        assert!(paths.contains(&"notes/adr/0004-other.md"));
         assert!(paths.contains(&"workspace.json"));
         assert!(paths.contains(&"ignored/workspace.dsl"));
         assert!(!paths.contains(&".hidden.md"));
@@ -1013,9 +1051,22 @@ mod tests {
         assert_eq!(readme.kind, ProjectFileKind::Document);
         assert_eq!(readme.title, "Read me");
         let first = snapshot.file("ADR/0001-first.MD").unwrap();
-        assert_eq!(first.kind, ProjectFileKind::Adr);
+        assert_eq!(first.kind, ProjectFileKind::Document);
         assert_eq!(first.title, "First");
-        assert_eq!(first.adr_number.as_deref(), Some("0001"));
+        assert_eq!(first.adr_number, None);
+        let other = snapshot.file("notes/adr/0004-other.md").unwrap();
+        assert_eq!(other.kind, ProjectFileKind::Document);
+        let second = snapshot.file("docs/adr/0002-second.md").unwrap();
+        assert_eq!(second.kind, ProjectFileKind::Adr);
+        assert_eq!(second.title, "Front second");
+        assert_eq!(second.adr_number.as_deref(), Some("7"));
+        let third = snapshot.file("Docs/ADR/0003-third.md").unwrap();
+        assert_eq!(third.kind, ProjectFileKind::Adr);
+        assert_eq!(third.title, "Third");
+        assert_eq!(third.adr_number.as_deref(), Some("0003"));
+        let nested = snapshot.file("docs/adr/nested/0001-nested.md").unwrap();
+        assert_eq!(nested.kind, ProjectFileKind::Adr);
+        assert_eq!(nested.title, "Nested");
         let workspace = snapshot.file("workspace.json").unwrap();
         assert_eq!(workspace.kind, ProjectFileKind::Workspace);
 
@@ -1024,7 +1075,14 @@ mod tests {
             .into_iter()
             .map(|file| file.path.as_str())
             .collect();
-        assert_eq!(adrs, vec!["docs/adr/0002-second.md", "ADR/0001-first.MD"]);
+        assert_eq!(
+            adrs,
+            vec![
+                "docs/adr/0002-second.md",
+                "Docs/ADR/0003-third.md",
+                "docs/adr/nested/0001-nested.md",
+            ]
+        );
     }
 
     #[test]

@@ -17,6 +17,7 @@ use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
 use crate::{
+    document,
     layout::{self, AutomaticLayoutSettings},
     style::{ElementVisual, RelationshipVisual, StyleResolver, ThemeStyles, load_workspace_styles},
 };
@@ -842,6 +843,8 @@ pub struct DocSection {
     pub filename: String,
     pub order: i64,
     pub content: String,
+    pub status: Option<String>,
+    pub date: Option<String>,
 }
 
 /// A decision record in a scope.
@@ -1456,14 +1459,8 @@ fn append_docs(
                 .filename
                 .clone()
                 .unwrap_or_else(|| format!("section-{}.md", index + 1));
-            let title = section
-                .title
-                .as_deref()
-                .map(str::trim)
-                .filter(|title| !title.is_empty())
-                .map(str::to_string)
-                .or_else(|| first_heading(&section.content))
-                .unwrap_or_else(|| filename_title(&filename));
+            let parsed =
+                document::parse_document(&section.content, section.title.as_deref(), &filename);
             let order = section.order.unwrap_or((index + 1) as i64);
             (
                 order,
@@ -1472,10 +1469,12 @@ fn append_docs(
                     key: format!("{scope_key}:section:{}", index),
                     scope_key: scope_key.to_string(),
                     scope_label: scope_label.to_string(),
-                    title,
+                    title: parsed.title,
                     filename,
                     order,
-                    content: section.content.clone(),
+                    content: parsed.body,
+                    status: nonempty(parsed.front_matter.status.as_deref()),
+                    date: nonempty(parsed.front_matter.date.as_deref()),
                 },
             )
         })
@@ -1484,22 +1483,30 @@ fn append_docs(
     sections.extend(local.into_iter().map(|(_, _, section)| section));
 
     for decision in &docs.decisions {
-        let number = decision.id.0.clone();
-        let title = decision
-            .title
-            .clone()
-            .filter(|title| !title.trim().is_empty())
-            .or_else(|| first_heading(&decision.content))
-            .unwrap_or_else(|| format!("ADR {number}"));
+        let (preview, _) = document::parse_front_matter(&decision.content);
+        let number = nonempty(Some(decision.id.0.as_str()))
+            .or_else(|| nonempty(preview.adr.as_deref()))
+            .unwrap_or_default();
+        let fallback = if number.trim().is_empty() {
+            "ADR".to_string()
+        } else {
+            format!("ADR {number}")
+        };
+        let parsed =
+            document::parse_document(&decision.content, decision.title.as_deref(), &fallback);
         decisions.push(Decision {
             key: format!("{scope_key}:{}", number),
             scope_key: scope_key.to_string(),
             scope_label: scope_label.to_string(),
             number,
-            title,
-            date: decision.date.clone().unwrap_or_default(),
-            status: decision.status.clone().unwrap_or_default(),
-            content: decision.content.clone(),
+            title: parsed.title,
+            date: nonempty(decision.date.as_deref())
+                .or_else(|| nonempty(parsed.front_matter.date.as_deref()))
+                .unwrap_or_default(),
+            status: nonempty(decision.status.as_deref())
+                .or_else(|| nonempty(parsed.front_matter.status.as_deref()))
+                .unwrap_or_default(),
+            content: parsed.body,
             links: decision
                 .links
                 .iter()
@@ -1509,28 +1516,11 @@ fn append_docs(
     }
 }
 
-fn first_heading(markdown: &str) -> Option<String> {
-    markdown.lines().find_map(|line| {
-        let trimmed = line.trim();
-        let heading = trimmed.trim_start_matches('#').trim();
-        if trimmed.starts_with('#') && !heading.is_empty() {
-            Some(heading.to_string())
-        } else {
-            None
-        }
-    })
-}
-
-fn filename_title(filename: &str) -> String {
-    let stem = filename.rsplit('/').next().unwrap_or(filename);
-    let stem = stem.strip_suffix(".md").unwrap_or(stem);
-    let stem =
-        stem.trim_start_matches(|character: char| character.is_ascii_digit() || character == '-');
-    if stem.is_empty() {
-        filename.to_string()
-    } else {
-        stem.replace(['-', '_'], " ")
-    }
+fn nonempty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
 }
 
 fn sort_decisions(decisions: &mut [Decision]) {
@@ -1660,6 +1650,49 @@ mod tests {
         assert_eq!(loaded.sections[0].title, "Intro");
         assert_eq!(loaded.decisions[0].number, "1");
         assert_eq!(loaded.views.len(), 2);
+    }
+
+    #[test]
+    fn resolves_document_titles_and_front_matter_metadata() {
+        let loaded = LoadedWorkspace::from_text(
+            PathBuf::from("workspace.json"),
+            r##"{
+                "name": "Example",
+                "documentation": {
+                    "sections": [
+                        {
+                            "filename": "01-first.md",
+                            "title": "Workspace title",
+                            "content": "---\ntitle: Front\ndate: 2026-12-26\n---\n# Heading\n\nBody"
+                        },
+                        {
+                            "filename": "02-front.md",
+                            "content": "---\ntitle: Front title\nstatus: Draft\n---\nBody"
+                        }
+                    ],
+                    "decisions": [{
+                        "id": "5",
+                        "title": "Use thing",
+                        "status": "",
+                        "content": "---\nstatus: Accepted\nadr: 7\ndate: 2026-01-02\n---\n# Heading\n\nText"
+                    }]
+                }
+            }"##,
+        )
+        .unwrap();
+        assert_eq!(loaded.sections[0].title, "Workspace title");
+        assert_eq!(loaded.sections[0].content, "Body");
+        assert_eq!(loaded.sections[0].date.as_deref(), Some("2026-12-26"));
+        assert_eq!(loaded.sections[0].status, None);
+        assert_eq!(loaded.sections[1].title, "Front title");
+        assert_eq!(loaded.sections[1].content, "Body");
+        assert_eq!(loaded.sections[1].status.as_deref(), Some("Draft"));
+        let decision = &loaded.decisions[0];
+        assert_eq!(decision.number, "5");
+        assert_eq!(decision.title, "Use thing");
+        assert_eq!(decision.status, "Accepted");
+        assert_eq!(decision.date, "2026-01-02");
+        assert_eq!(decision.content, "Text");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! The native GPUI application: window shell, diagram page, documentation and decisions.
+//! The native GPUI application: window shell, diagram page and documentation.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -102,28 +102,33 @@ pub fn bind_keys(cx: &mut App) {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum SelectedDocument {
-    Workspace(String),
-    Project(String),
+    WorkspaceSection(String),
+    WorkspaceAdr(String),
+    ProjectDocument(String),
+    ProjectAdr(String),
 }
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DocumentLocation {
     WorkspaceFile(String),
+    WorkspaceAdrs(String),
     ProjectFolder(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum SelectedDecision {
-    Workspace(String),
-    Project(String),
+enum WorkspaceLoadTarget {
+    Default,
+    Documentation(Option<String>),
+    Adrs(Option<String>),
+    StartupAdrs,
 }
 
-/// The four reader pages.
+/// The three reader pages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppPage {
     Dashboard,
     Diagrams,
     Documentation,
-    Decisions,
 }
 
 impl AppPage {
@@ -132,16 +137,26 @@ impl AppPage {
             Self::Dashboard => "dashboard",
             Self::Diagrams => "diagrams",
             Self::Documentation => "docs",
-            Self::Decisions => "adrs",
         }
     }
+}
 
+/// The page requested at startup, including the CLI ADRs alias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartupPage {
+    Dashboard,
+    Diagrams,
+    Documentation,
+    Adrs,
+}
+
+impl StartupPage {
     pub fn from_slug(slug: &str) -> Option<Self> {
         match slug.trim().to_ascii_lowercase().as_str() {
             "dashboard" => Some(Self::Dashboard),
             "diagrams" | "views" => Some(Self::Diagrams),
             "docs" | "documentation" => Some(Self::Documentation),
-            "adrs" | "decisions" => Some(Self::Decisions),
+            "adrs" | "decisions" => Some(Self::Adrs),
             _ => None,
         }
     }
@@ -152,7 +167,7 @@ impl AppPage {
 pub struct StartupOptions {
     pub project: Option<PathBuf>,
     pub workspace: Option<PathBuf>,
-    pub page: Option<AppPage>,
+    pub page: Option<StartupPage>,
     pub view: Option<String>,
     pub edit: bool,
     pub dark: bool,
@@ -183,7 +198,6 @@ pub struct RepoticsApp {
     document_location: Option<DocumentLocation>,
     doc_include_subfolders: bool,
     documentation_split: DocumentationSplit,
-    selected_decision: Option<SelectedDecision>,
     decision_filter: Option<String>,
     doc_scroll: gpui::ScrollHandle,
     doc_sections: Entity<Sections>,
@@ -191,7 +205,6 @@ pub struct RepoticsApp {
     doc_toc_focus: FocusHandle,
     doc_toc_previous_focus: Option<FocusHandle>,
     pending_toc_scroll: Option<(SharedString, gpui::Point<gpui::Pixels>)>,
-    decision_scroll: gpui::ScrollHandle,
     root_focus: FocusHandle,
     palette_open: bool,
     palette_input: Entity<TextInput>,
@@ -300,7 +313,6 @@ impl RepoticsApp {
             document_location: None,
             doc_include_subfolders: false,
             documentation_split: DocumentationSplit::open(),
-            selected_decision: None,
             decision_filter: None,
             doc_scroll,
             doc_sections,
@@ -308,7 +320,6 @@ impl RepoticsApp {
             doc_toc_focus,
             doc_toc_previous_focus: None,
             pending_toc_scroll: None,
-            decision_scroll: gpui::ScrollHandle::new(),
             root_focus,
             palette_open: false,
             palette_input,
@@ -365,7 +376,7 @@ impl RepoticsApp {
         &mut self,
         project: PathBuf,
         explicit: Option<PathBuf>,
-        requested_page: Option<AppPage>,
+        requested_page: Option<StartupPage>,
         requested_view: Option<String>,
         requested_edit: bool,
         initial: bool,
@@ -404,6 +415,13 @@ impl RepoticsApp {
         self.sync_menus(cx);
         self.initialize_project_index(&project_dir, cx);
         self.start_project_refresh(cx);
+        if matches!(
+            requested_page,
+            Some(StartupPage::Documentation | StartupPage::Adrs)
+        ) && self.project_snapshot.files.is_empty()
+        {
+            self.project_snapshot = project_index::scan_project_snapshot(&project_dir);
+        }
         let explicit_path = match explicit {
             Some(given) => match project::resolve_explicit_workspace(&project_dir, &given) {
                 Ok(path) => Some(path),
@@ -415,6 +433,7 @@ impl RepoticsApp {
             },
             None => None,
         };
+        let mut workspace_loaded = false;
         if let Some(path) = explicit_path {
             if !self.workspace_files.contains(&path) {
                 self.workspace_files.push(path.clone());
@@ -428,6 +447,7 @@ impl RepoticsApp {
                 window,
                 cx,
             );
+            workspace_loaded = true;
         } else if self.workspace_files.len() == 1 {
             let path = self.workspace_files[0].clone();
             self.load_selected_workspace(
@@ -438,8 +458,45 @@ impl RepoticsApp {
                 window,
                 cx,
             );
+            workspace_loaded = true;
+        }
+        if !workspace_loaded {
+            self.apply_project_page_request(requested_page, cx);
+            self.sync_menus(cx);
         }
         cx.notify();
+    }
+
+    fn apply_project_page_request(
+        &mut self,
+        requested_page: Option<StartupPage>,
+        cx: &mut Context<Self>,
+    ) {
+        let requested_docs = matches!(
+            requested_page,
+            Some(StartupPage::Documentation | StartupPage::Adrs)
+        );
+        if !requested_docs || !self.has_reader_documents() {
+            return;
+        }
+        self.page = AppPage::Documentation;
+        let first_project_adr = self
+            .project_snapshot
+            .project_markdown_files()
+            .into_iter()
+            .find(|file| file.kind == ProjectFileKind::Adr)
+            .map(|file| file.path.clone());
+        if requested_page == Some(StartupPage::Adrs)
+            && let Some(path) = first_project_adr
+        {
+            self.selected_document = Some(SelectedDocument::ProjectAdr(path.clone()));
+            self.document_location = Some(DocumentLocation::ProjectFolder(
+                document_parent(&path).to_string(),
+            ));
+            self.record_current_document();
+            return;
+        }
+        self.reconcile_documentation_state(cx);
     }
 
     fn clear_workspace_state(&mut self, cx: &mut Context<Self>) {
@@ -455,7 +512,6 @@ impl RepoticsApp {
         self.dirty.store(false, Ordering::Relaxed);
         self.selected_document = None;
         self.document_location = None;
-        self.selected_decision = None;
         self.decision_filter = None;
         self.doc_toc_open = false;
         self.doc_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -466,19 +522,23 @@ impl RepoticsApp {
     fn load_selected_workspace(
         &mut self,
         path: PathBuf,
-        requested_page: Option<AppPage>,
+        requested_page: Option<StartupPage>,
         requested_view: Option<String>,
         requested_edit: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let target = if matches!(requested_page, Some(StartupPage::Adrs)) {
+            WorkspaceLoadTarget::StartupAdrs
+        } else {
+            WorkspaceLoadTarget::Default
+        };
         self.load_selected_workspace_to(
             path,
             requested_page,
             requested_view,
             requested_edit,
-            None,
-            false,
+            target,
             window,
             cx,
         );
@@ -487,11 +547,10 @@ impl RepoticsApp {
     fn load_selected_workspace_to(
         &mut self,
         path: PathBuf,
-        requested_page: Option<AppPage>,
+        requested_page: Option<StartupPage>,
         requested_view: Option<String>,
         requested_edit: bool,
-        requested_section: Option<String>,
-        select_workspace_location: bool,
+        target: WorkspaceLoadTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -507,7 +566,6 @@ impl RepoticsApp {
         self.dirty.store(false, Ordering::Relaxed);
         self.selected_document = None;
         self.document_location = None;
-        self.selected_decision = None;
         self.decision_filter = None;
         self.doc_toc_open = false;
         self.page = AppPage::Dashboard;
@@ -524,7 +582,7 @@ impl RepoticsApp {
                     .files
                     .iter()
                     .any(|file| file.kind == ProjectFileKind::Document);
-                let project_has_decisions = self
+                let project_has_adrs = self
                     .project_snapshot
                     .files
                     .iter()
@@ -533,31 +591,84 @@ impl RepoticsApp {
                     &workspace,
                     requested_page,
                     project_has_docs,
-                    project_has_decisions,
+                    project_has_adrs,
                 );
                 let view_key = requested_view
                     .filter(|key| workspace.view(key).is_some())
                     .or_else(|| workspace.default_view.clone());
-                let selected_section = requested_section
-                    .filter(|key| workspace.sections.iter().any(|section| section.key == *key))
-                    .or_else(|| {
-                        workspace
-                            .sections
-                            .first()
-                            .map(|section| section.key.clone())
-                    });
                 let workspace_label = self
                     .project_dir
                     .as_deref()
                     .map(|project| workspace_file_label(project, &path));
-                self.selected_document = selected_section.map(SelectedDocument::Workspace);
-                self.document_location = workspace_label
-                    .map(DocumentLocation::WorkspaceFile)
-                    .filter(|_| select_workspace_location || self.selected_document.is_some());
-                self.selected_decision = workspace
-                    .decisions
-                    .first()
-                    .map(|decision| SelectedDecision::Workspace(decision.key.clone()));
+                let first_project_adr = self
+                    .project_snapshot
+                    .project_markdown_files()
+                    .into_iter()
+                    .find(|file| file.kind == ProjectFileKind::Adr)
+                    .map(|file| file.path.clone());
+                let (selected_document, document_location) = if page == AppPage::Documentation {
+                    match target {
+                        WorkspaceLoadTarget::Default => (None, None),
+                        WorkspaceLoadTarget::Documentation(requested_section) => {
+                            let selected = requested_section
+                                .filter(|key| {
+                                    workspace.sections.iter().any(|section| section.key == *key)
+                                })
+                                .or_else(|| {
+                                    workspace
+                                        .sections
+                                        .first()
+                                        .map(|section| section.key.clone())
+                                });
+                            (
+                                selected.map(SelectedDocument::WorkspaceSection),
+                                workspace_label.clone().map(DocumentLocation::WorkspaceFile),
+                            )
+                        }
+                        WorkspaceLoadTarget::Adrs(requested_adr) => {
+                            let selected = requested_adr
+                                .filter(|key| {
+                                    workspace
+                                        .decisions
+                                        .iter()
+                                        .any(|decision| decision.key == *key)
+                                })
+                                .or_else(|| {
+                                    workspace
+                                        .decisions
+                                        .first()
+                                        .map(|decision| decision.key.clone())
+                                });
+                            (
+                                selected.map(SelectedDocument::WorkspaceAdr),
+                                workspace_label.clone().map(DocumentLocation::WorkspaceAdrs),
+                            )
+                        }
+                        WorkspaceLoadTarget::StartupAdrs => {
+                            if !workspace.decisions.is_empty() {
+                                (
+                                    workspace.decisions.first().map(|decision| {
+                                        SelectedDocument::WorkspaceAdr(decision.key.clone())
+                                    }),
+                                    workspace_label.clone().map(DocumentLocation::WorkspaceAdrs),
+                                )
+                            } else if let Some(path) = first_project_adr {
+                                (
+                                    Some(SelectedDocument::ProjectAdr(path.clone())),
+                                    Some(DocumentLocation::ProjectFolder(
+                                        document_parent(&path).to_string(),
+                                    )),
+                                )
+                            } else {
+                                (None, None)
+                            }
+                        }
+                    }
+                } else {
+                    (None, None)
+                };
+                self.selected_document = selected_document;
+                self.document_location = document_location;
                 self.doc_scroll.set_offset(point(px(0.0), px(0.0)));
                 let scroll = self.doc_scroll.clone();
                 self.doc_sections = cx.new(|_| Sections::new(scroll));
@@ -892,10 +1003,13 @@ impl RepoticsApp {
                 self.workspace.is_some() && self.page != AppPage::Diagrams
             }
             ApplicationCommand::Documentation => {
-                self.page != AppPage::Documentation && self.has_documentation()
+                self.page != AppPage::Documentation && self.has_reader_documents()
             }
-            ApplicationCommand::Decisions => {
-                self.page != AppPage::Decisions && self.has_decisions()
+            ApplicationCommand::WorkspaceAdrs => {
+                self.workspace
+                    .as_ref()
+                    .is_some_and(|workspace| !workspace.decisions.is_empty())
+                    && !self.workspace_adrs_active()
             }
             ApplicationCommand::QuickOpen => self.project_dir.is_some(),
             ApplicationCommand::EditLayout => {
@@ -947,7 +1061,6 @@ impl RepoticsApp {
             }
             ApplicationCommand::CalculateLayout => self.calculate_layout(cx),
             ApplicationCommand::Dashboard => self.select_page(AppPage::Dashboard, window, cx),
-            ApplicationCommand::Decisions => self.select_page(AppPage::Decisions, window, cx),
             ApplicationCommand::Diagrams => self.select_page(AppPage::Diagrams, window, cx),
             ApplicationCommand::DiscardChanges => self.discard_edits(window, cx),
             ApplicationCommand::DistributeHorizontally => {
@@ -968,6 +1081,7 @@ impl RepoticsApp {
             ApplicationCommand::SaveLayout => self.save_layout(cx),
             ApplicationCommand::ToggleTheme => self.toggle_theme(window, cx),
             ApplicationCommand::Undo => self.undo(cx),
+            ApplicationCommand::WorkspaceAdrs => self.open_workspace_adrs(window, cx),
         }
     }
 
@@ -1683,7 +1797,8 @@ impl RepoticsApp {
             return;
         }
         let requested_page = match self.page {
-            AppPage::Documentation | AppPage::Decisions | AppPage::Diagrams => Some(self.page),
+            AppPage::Documentation => Some(StartupPage::Documentation),
+            AppPage::Diagrams => Some(StartupPage::Diagrams),
             AppPage::Dashboard => None,
         };
         self.load_selected_workspace(path, requested_page, None, false, window, cx);
@@ -1718,27 +1833,24 @@ impl RepoticsApp {
                 );
                 return;
             }
-            let (page, view, section) = match object.kind {
-                WorkspaceObjectKind::View => {
-                    (AppPage::Diagrams, Some(object.object_key.clone()), None)
-                }
-                WorkspaceObjectKind::Documentation => (
-                    AppPage::Documentation,
-                    None,
+            let (page, view, target) = match object.kind {
+                WorkspaceObjectKind::View => (
+                    Some(StartupPage::Diagrams),
                     Some(object.object_key.clone()),
+                    WorkspaceLoadTarget::Default,
                 ),
-                WorkspaceObjectKind::Decision => (AppPage::Decisions, None, None),
+                WorkspaceObjectKind::Documentation => (
+                    Some(StartupPage::Documentation),
+                    None,
+                    WorkspaceLoadTarget::Documentation(Some(object.object_key.clone())),
+                ),
+                WorkspaceObjectKind::Decision => (
+                    Some(StartupPage::Documentation),
+                    None,
+                    WorkspaceLoadTarget::Adrs(Some(object.object_key.clone())),
+                ),
             };
-            self.load_selected_workspace_to(
-                path,
-                Some(page),
-                view,
-                false,
-                section,
-                false,
-                window,
-                cx,
-            );
+            self.load_selected_workspace_to(path, page, view, false, target, window, cx);
             if self.load_error.is_some() {
                 return;
             }
@@ -1751,17 +1863,11 @@ impl RepoticsApp {
                 }
             }
             WorkspaceObjectKind::Documentation => {
-                self.select_page(AppPage::Documentation, window, cx);
-                if self.page == AppPage::Documentation {
-                    self.show_workspace_document(object.object_key, cx);
-                }
+                self.show_workspace_document(object.object_key, cx);
             }
             WorkspaceObjectKind::Decision => {
-                self.select_page(AppPage::Decisions, window, cx);
-                if self.page == AppPage::Decisions {
-                    self.decision_filter = None;
-                    self.show_workspace_decision(object.object_key, cx);
-                }
+                self.decision_filter = None;
+                self.show_workspace_adr(object.object_key, cx);
             }
         }
     }
@@ -2233,7 +2339,7 @@ impl RepoticsApp {
                 .any(|file| file.kind == ProjectFileKind::Document)
     }
 
-    fn has_decisions(&self) -> bool {
+    fn has_adrs(&self) -> bool {
         self.workspace
             .as_ref()
             .is_some_and(|workspace| !workspace.decisions.is_empty())
@@ -2244,6 +2350,25 @@ impl RepoticsApp {
                 .any(|file| file.kind == ProjectFileKind::Adr)
     }
 
+    fn has_reader_documents(&self) -> bool {
+        self.has_documentation() || self.has_adrs()
+    }
+
+    fn workspace_adrs_active(&self) -> bool {
+        let Some(workspace) = self.workspace.as_ref() else {
+            return false;
+        };
+        let Some(project) = self.project_dir.as_deref() else {
+            return false;
+        };
+        let label = workspace_file_label(project, &workspace.path);
+        self.page == AppPage::Documentation
+            && matches!(
+                &self.document_location,
+                Some(DocumentLocation::WorkspaceAdrs(current)) if current == &label
+            )
+    }
+
     fn select_page(&mut self, page: AppPage, window: &mut Window, cx: &mut Context<Self>) {
         if page == self.page {
             return;
@@ -2251,8 +2376,7 @@ impl RepoticsApp {
         let available = match page {
             AppPage::Dashboard => true,
             AppPage::Diagrams => self.workspace.is_some(),
-            AppPage::Documentation => self.has_documentation(),
-            AppPage::Decisions => self.has_decisions(),
+            AppPage::Documentation => self.has_reader_documents(),
         };
         if !available {
             return;
@@ -2280,6 +2404,24 @@ impl RepoticsApp {
         }
         self.sync_menus(cx);
         cx.notify();
+    }
+
+    fn prepare_documentation_page(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.page == AppPage::Documentation {
+            return true;
+        }
+        if self.edit_mode && self.dirty.load(Ordering::Relaxed) {
+            self.notify(
+                "Save or discard layout changes before leaving the diagram.",
+                Severity::Warning,
+                cx,
+            );
+            return false;
+        }
+        self.edit_mode = false;
+        self.dirty.store(false, Ordering::Relaxed);
+        self.page = AppPage::Documentation;
+        true
     }
 
     fn select_view(&mut self, key: String, window: &mut Window, cx: &mut Context<Self>) {
@@ -2386,6 +2528,50 @@ impl RepoticsApp {
         self.pending_toc_scroll = None;
     }
 
+    fn project_folder_for(&self, path: &str) -> String {
+        let project_markdown = self.project_snapshot.project_markdown_files();
+        match &self.document_location {
+            Some(DocumentLocation::ProjectFolder(folder))
+                if folder_has_direct_markdown(&project_markdown, folder)
+                    && document_in_folder(path, folder, self.doc_include_subfolders) =>
+            {
+                folder.clone()
+            }
+            _ => document_parent(path).to_string(),
+        }
+    }
+
+    fn workspace_path_for_label(&self, label: &str) -> Option<PathBuf> {
+        let project = self.project_dir.as_deref()?;
+        self.workspace_files
+            .iter()
+            .find(|file| workspace_file_label(project, file) == label)
+            .cloned()
+            .or_else(|| {
+                self.workspace.as_ref().and_then(|workspace| {
+                    (workspace_file_label(project, &workspace.path) == label)
+                        .then(|| workspace.path.clone())
+                })
+            })
+    }
+
+    fn visible_workspace_adrs(&self) -> Vec<&Decision> {
+        self.workspace
+            .as_ref()
+            .map(|workspace| {
+                workspace
+                    .decisions
+                    .iter()
+                    .filter(|decision| {
+                        self.decision_filter
+                            .as_deref()
+                            .is_none_or(|scope| decision.scope_key == scope)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn record_current_document(&mut self) {
         if self.page != AppPage::Documentation {
             return;
@@ -2394,7 +2580,7 @@ impl RepoticsApp {
             return;
         };
         let document = match &self.selected_document {
-            Some(SelectedDocument::Workspace(key)) => {
+            Some(SelectedDocument::WorkspaceSection(key)) => {
                 self.workspace.as_ref().and_then(|workspace| {
                     workspace
                         .sections
@@ -2410,10 +2596,31 @@ impl RepoticsApp {
                         })
                 })
             }
-            Some(SelectedDocument::Project(path)) => self
+            Some(SelectedDocument::WorkspaceAdr(key)) => {
+                self.workspace.as_ref().and_then(|workspace| {
+                    workspace
+                        .decisions
+                        .iter()
+                        .find(|decision| &decision.key == key)
+                        .map(|decision| {
+                            VisitedDocument::workspace_adr(
+                                project_index::path_key(&project, &workspace.path),
+                                key.clone(),
+                                decision.title.clone(),
+                                decision.scope_label.clone(),
+                            )
+                        })
+                })
+            }
+            Some(SelectedDocument::ProjectDocument(path)) => self
                 .project_snapshot
                 .file(path)
                 .filter(|file| file.kind == ProjectFileKind::Document)
+                .map(|file| VisitedDocument::project(path.clone(), file.title.clone())),
+            Some(SelectedDocument::ProjectAdr(path)) => self
+                .project_snapshot
+                .file(path)
+                .filter(|file| file.kind == ProjectFileKind::Adr)
                 .map(|file| VisitedDocument::project(path.clone(), file.title.clone())),
             None => None,
         };
@@ -2429,9 +2636,9 @@ impl RepoticsApp {
         let Some(project) = self.project_dir.clone() else {
             return;
         };
-        let project_docs: HashSet<String> = self
+        let project_files: HashSet<String> = self
             .project_snapshot
-            .project_documents()
+            .project_markdown_files()
             .into_iter()
             .map(|file| file.path.clone())
             .collect();
@@ -2443,21 +2650,38 @@ impl RepoticsApp {
                     .iter()
                     .map(|section| section.key.clone())
                     .collect::<HashSet<_>>(),
+                workspace
+                    .decisions
+                    .iter()
+                    .map(|decision| decision.key.clone())
+                    .collect::<HashSet<_>>(),
             )
         });
         if let Err(error) =
             self.recent_documents
                 .retain_for_project(&project, |entry| match entry {
-                    VisitedDocument::Project { path, .. } => project_docs.contains(path),
+                    VisitedDocument::Project { path, .. } => project_files.contains(path),
                     VisitedDocument::Workspace { workspace, key, .. } => {
                         let path = project_index::key_path(&project, workspace);
                         if !path.is_file() {
                             return false;
                         }
-                        if let Some((loaded_path, section_keys)) = &loaded_workspace
+                        if let Some((loaded_path, section_keys, _)) = &loaded_workspace
                             && loaded_path == workspace
                         {
                             return section_keys.contains(key);
+                        }
+                        true
+                    }
+                    VisitedDocument::WorkspaceAdr { workspace, key, .. } => {
+                        let path = project_index::key_path(&project, workspace);
+                        if !path.is_file() {
+                            return false;
+                        }
+                        if let Some((loaded_path, _, adr_keys)) = &loaded_workspace
+                            && loaded_path == workspace
+                        {
+                            return adr_keys.contains(key);
                         }
                         true
                     }
@@ -2476,28 +2700,67 @@ impl RepoticsApp {
             .as_ref()
             .map(|workspace| workspace.sections.as_slice())
             .unwrap_or(&[]);
+        let workspace_adrs: &[Decision] = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.decisions.as_slice())
+            .unwrap_or(&[]);
         let loaded_workspace_label = self.project_dir.as_deref().and_then(|project| {
             self.workspace
                 .as_ref()
                 .map(|workspace| workspace_file_label(project, &workspace.path))
         });
-        let project_docs = self.project_snapshot.project_documents();
+        let project_markdown = self.project_snapshot.project_markdown_files();
         let previous_document = self.selected_document.clone();
-        if workspace_sections.is_empty() && project_docs.is_empty() {
+        let previous_location = self.document_location.clone();
+        if workspace_sections.is_empty() && workspace_adrs.is_empty() && project_markdown.is_empty()
+        {
             self.selected_document = None;
             self.document_location = None;
-            if previous_document.is_some() {
+            if previous_document.is_some() || previous_location.is_some() {
                 self.reset_doc_scroll(cx);
             }
             return;
         }
+        let filter_valid = self.decision_filter.as_deref().is_some_and(|scope| {
+            workspace_adrs
+                .iter()
+                .any(|decision| decision.scope_key == scope)
+        });
+        if !filter_valid {
+            self.decision_filter = None;
+        }
+        let visible_workspace_adrs: Vec<&Decision> = workspace_adrs
+            .iter()
+            .filter(|decision| {
+                self.decision_filter
+                    .as_deref()
+                    .is_none_or(|scope| decision.scope_key == scope)
+            })
+            .collect();
+        if let Some(SelectedDocument::WorkspaceAdr(key)) = self.selected_document.clone()
+            && workspace_adrs.iter().any(|decision| decision.key == key)
+            && !visible_workspace_adrs
+                .iter()
+                .any(|decision| decision.key == key)
+        {
+            self.selected_document = visible_workspace_adrs
+                .first()
+                .map(|decision| SelectedDocument::WorkspaceAdr(decision.key.clone()));
+        }
         let valid_selection = match &self.selected_document {
-            Some(SelectedDocument::Workspace(key)) => {
+            Some(SelectedDocument::WorkspaceSection(key)) => {
                 workspace_sections.iter().any(|section| &section.key == key)
             }
-            Some(SelectedDocument::Project(path)) => {
-                project_docs.iter().any(|file| &file.path == path)
+            Some(SelectedDocument::WorkspaceAdr(key)) => {
+                workspace_adrs.iter().any(|decision| &decision.key == key)
             }
+            Some(SelectedDocument::ProjectDocument(path)) => project_markdown
+                .iter()
+                .any(|file| file.kind == ProjectFileKind::Document && &file.path == path),
+            Some(SelectedDocument::ProjectAdr(path)) => project_markdown
+                .iter()
+                .any(|file| file.kind == ProjectFileKind::Adr && &file.path == path),
             None => false,
         };
         let explicit_workspace_location = loaded_workspace_label.as_deref().is_some_and(|label| {
@@ -2506,15 +2769,27 @@ impl RepoticsApp {
                 Some(DocumentLocation::WorkspaceFile(current)) if current == label
             )
         });
+        let explicit_workspace_adrs_location =
+            loaded_workspace_label.as_deref().is_some_and(|label| {
+                matches!(
+                    &self.document_location,
+                    Some(DocumentLocation::WorkspaceAdrs(current)) if current == label
+                )
+            });
         if !valid_selection {
             if explicit_workspace_location {
                 self.selected_document = workspace_sections
                     .first()
-                    .map(|section| SelectedDocument::Workspace(section.key.clone()));
+                    .map(|section| SelectedDocument::WorkspaceSection(section.key.clone()));
+            } else if explicit_workspace_adrs_location {
+                self.selected_document = visible_workspace_adrs
+                    .first()
+                    .map(|decision| SelectedDocument::WorkspaceAdr(decision.key.clone()));
             } else if let Some((document, location)) = default_document_selection(
                 loaded_workspace_label.as_deref(),
                 workspace_sections,
-                &project_docs,
+                &visible_workspace_adrs,
+                &project_markdown,
             ) {
                 self.selected_document = Some(document);
                 self.document_location = Some(location);
@@ -2524,44 +2799,59 @@ impl RepoticsApp {
             }
         } else {
             match self.selected_document.clone() {
-                Some(SelectedDocument::Workspace(_)) => {
+                Some(SelectedDocument::WorkspaceSection(_)) => {
                     self.document_location = loaded_workspace_label
                         .clone()
                         .map(DocumentLocation::WorkspaceFile);
                 }
-                Some(SelectedDocument::Project(path)) => {
-                    let folder = match &self.document_location {
-                        Some(DocumentLocation::ProjectFolder(folder))
-                            if folder_has_direct_document(&project_docs, folder)
-                                && document_in_folder(
-                                    &path,
-                                    folder,
-                                    self.doc_include_subfolders,
-                                ) =>
-                        {
-                            folder.clone()
-                        }
-                        _ => document_parent(&path).to_string(),
-                    };
+                Some(SelectedDocument::WorkspaceAdr(_)) => {
+                    self.document_location = loaded_workspace_label
+                        .clone()
+                        .map(DocumentLocation::WorkspaceAdrs);
+                }
+                Some(SelectedDocument::ProjectDocument(path))
+                | Some(SelectedDocument::ProjectAdr(path)) => {
+                    let folder = self.project_folder_for(&path);
                     self.document_location = Some(DocumentLocation::ProjectFolder(folder));
                 }
                 None => {}
             }
         }
-        if self.selected_document != previous_document {
+        if self.selected_document != previous_document
+            || self.document_location != previous_location
+        {
             self.reset_doc_scroll(cx);
         }
         self.record_current_document();
     }
 
     fn show_workspace_document(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.prepare_documentation_page(cx) {
+            return;
+        }
         let location = self.project_dir.as_deref().and_then(|project| {
             self.workspace.as_ref().map(|workspace| {
                 DocumentLocation::WorkspaceFile(workspace_file_label(project, &workspace.path))
             })
         });
-        self.page = AppPage::Documentation;
-        self.selected_document = Some(SelectedDocument::Workspace(key));
+        self.selected_document = Some(SelectedDocument::WorkspaceSection(key));
+        self.document_location = location;
+        self.reset_doc_scroll(cx);
+        self.record_current_document();
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn show_workspace_adr(&mut self, key: String, cx: &mut Context<Self>) {
+        if !self.prepare_documentation_page(cx) {
+            return;
+        }
+        let location = self.project_dir.as_deref().and_then(|project| {
+            self.workspace.as_ref().map(|workspace| {
+                DocumentLocation::WorkspaceAdrs(workspace_file_label(project, &workspace.path))
+            })
+        });
+        self.selected_document = Some(SelectedDocument::WorkspaceAdr(key));
         self.document_location = location;
         self.reset_doc_scroll(cx);
         self.record_current_document();
@@ -2574,22 +2864,70 @@ impl RepoticsApp {
             .project_snapshot
             .file(&path)
             .is_none_or(|file| file.kind != ProjectFileKind::Document)
+            || !self.prepare_documentation_page(cx)
         {
             return;
         }
-        let project_docs = self.project_snapshot.project_documents();
-        let folder = match &self.document_location {
-            Some(DocumentLocation::ProjectFolder(folder))
-                if folder_has_direct_document(&project_docs, folder)
-                    && document_in_folder(&path, folder, self.doc_include_subfolders) =>
-            {
-                folder.clone()
-            }
-            _ => document_parent(&path).to_string(),
-        };
-        self.page = AppPage::Documentation;
-        self.selected_document = Some(SelectedDocument::Project(path));
+        let folder = self.project_folder_for(&path);
+        self.selected_document = Some(SelectedDocument::ProjectDocument(path));
         self.document_location = Some(DocumentLocation::ProjectFolder(folder));
+        self.reset_doc_scroll(cx);
+        self.record_current_document();
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn show_project_adr(&mut self, path: String, cx: &mut Context<Self>) {
+        if self
+            .project_snapshot
+            .file(&path)
+            .is_none_or(|file| file.kind != ProjectFileKind::Adr)
+            || !self.prepare_documentation_page(cx)
+        {
+            return;
+        }
+        let folder = self.project_folder_for(&path);
+        self.selected_document = Some(SelectedDocument::ProjectAdr(path));
+        self.document_location = Some(DocumentLocation::ProjectFolder(folder));
+        self.reset_doc_scroll(cx);
+        self.record_current_document();
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn open_workspace_adrs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.as_ref() else {
+            return;
+        };
+        if workspace.decisions.is_empty() || self.workspace_adrs_active() {
+            return;
+        }
+        let selected = match &self.selected_document {
+            Some(SelectedDocument::WorkspaceAdr(key))
+                if workspace
+                    .decisions
+                    .iter()
+                    .any(|decision| &decision.key == key) =>
+            {
+                Some(key.clone())
+            }
+            _ => workspace
+                .decisions
+                .first()
+                .map(|decision| decision.key.clone()),
+        };
+        let location = self.project_dir.as_deref().map(|project| {
+            DocumentLocation::WorkspaceAdrs(workspace_file_label(project, &workspace.path))
+        });
+        if !self.prepare_documentation_page(cx) {
+            return;
+        }
+        if self.doc_toc_open {
+            self.close_doc_toc_popup(window, cx);
+        }
+        self.selected_document = selected.map(SelectedDocument::WorkspaceAdr);
+        self.document_location = location;
+        self.decision_filter = None;
         self.reset_doc_scroll(cx);
         self.record_current_document();
         self.sync_menus(cx);
@@ -2602,21 +2940,7 @@ impl RepoticsApp {
         };
         match location {
             DocumentLocation::WorkspaceFile(label) => {
-                let Some(project) = self.project_dir.clone() else {
-                    return;
-                };
-                let Some(path) = self
-                    .workspace_files
-                    .iter()
-                    .find(|file| workspace_file_label(&project, file) == label)
-                    .cloned()
-                    .or_else(|| {
-                        self.workspace.as_ref().and_then(|workspace| {
-                            (workspace_file_label(&project, &workspace.path) == label)
-                                .then(|| workspace.path.clone())
-                        })
-                    })
-                else {
+                let Some(path) = self.workspace_path_for_label(&label) else {
                     return;
                 };
                 let is_loaded = self.selected_workspace.as_deref() == Some(path.as_path())
@@ -2632,11 +2956,10 @@ impl RepoticsApp {
                     }
                     self.load_selected_workspace_to(
                         path,
-                        Some(AppPage::Documentation),
+                        Some(StartupPage::Documentation),
                         None,
                         false,
-                        None,
-                        true,
+                        WorkspaceLoadTarget::Documentation(None),
                         window,
                         cx,
                     );
@@ -2648,7 +2971,7 @@ impl RepoticsApp {
                     .map(|workspace| workspace.sections.as_slice())
                     .unwrap_or(&[]);
                 let selected_key = match &self.selected_document {
-                    Some(SelectedDocument::Workspace(key))
+                    Some(SelectedDocument::WorkspaceSection(key))
                         if sections.iter().any(|section| &section.key == key) =>
                     {
                         Some(key.clone())
@@ -2658,7 +2981,53 @@ impl RepoticsApp {
                 let previous_document = self.selected_document.clone();
                 self.page = AppPage::Documentation;
                 self.document_location = Some(DocumentLocation::WorkspaceFile(label));
-                self.selected_document = selected_key.map(SelectedDocument::Workspace);
+                self.selected_document = selected_key.map(SelectedDocument::WorkspaceSection);
+                if self.selected_document != previous_document {
+                    self.reset_doc_scroll(cx);
+                }
+                self.record_current_document();
+                self.sync_menus(cx);
+                cx.notify();
+            }
+            DocumentLocation::WorkspaceAdrs(label) => {
+                let Some(path) = self.workspace_path_for_label(&label) else {
+                    return;
+                };
+                let is_loaded = self.selected_workspace.as_deref() == Some(path.as_path())
+                    && self.workspace.is_some();
+                if !is_loaded {
+                    if self.edit_mode && self.dirty.load(Ordering::Relaxed) {
+                        self.notify(
+                            "Save or discard layout changes before opening another workspace file.",
+                            Severity::Warning,
+                            cx,
+                        );
+                        return;
+                    }
+                    self.load_selected_workspace_to(
+                        path,
+                        Some(StartupPage::Documentation),
+                        None,
+                        false,
+                        WorkspaceLoadTarget::Adrs(None),
+                        window,
+                        cx,
+                    );
+                    return;
+                }
+                let visible = self.visible_workspace_adrs();
+                let selected_key = match &self.selected_document {
+                    Some(SelectedDocument::WorkspaceAdr(key))
+                        if visible.iter().any(|decision| &decision.key == key) =>
+                    {
+                        Some(key.clone())
+                    }
+                    _ => visible.first().map(|decision| decision.key.clone()),
+                };
+                let previous_document = self.selected_document.clone();
+                self.page = AppPage::Documentation;
+                self.document_location = Some(DocumentLocation::WorkspaceAdrs(label));
+                self.selected_document = selected_key.map(SelectedDocument::WorkspaceAdr);
                 if self.selected_document != previous_document {
                     self.reset_doc_scroll(cx);
                 }
@@ -2667,26 +3036,31 @@ impl RepoticsApp {
                 cx.notify();
             }
             DocumentLocation::ProjectFolder(folder) => {
-                let project_docs = self.project_snapshot.project_documents();
-                if !folder_has_direct_document(&project_docs, &folder) {
+                let project_markdown = self.project_snapshot.project_markdown_files();
+                if !folder_has_direct_markdown(&project_markdown, &folder) {
                     return;
                 }
-                let keep_current = matches!(
-                    &self.selected_document,
-                    Some(SelectedDocument::Project(path))
-                        if document_in_folder(path, &folder, self.doc_include_subfolders)
-                );
+                let keep_current = match &self.selected_document {
+                    Some(SelectedDocument::ProjectDocument(path))
+                    | Some(SelectedDocument::ProjectAdr(path)) => {
+                        document_in_folder(path, &folder, self.doc_include_subfolders)
+                    }
+                    _ => false,
+                };
+                let previous_document = self.selected_document.clone();
                 if !keep_current {
-                    let docs =
-                        folder_documents(&project_docs, &folder, self.doc_include_subfolders);
-                    let Some(first) = docs.first() else {
+                    let files =
+                        folder_markdown(&project_markdown, &folder, self.doc_include_subfolders);
+                    let Some(first) = files.first() else {
                         return;
                     };
-                    self.selected_document = Some(SelectedDocument::Project(first.path.clone()));
-                    self.reset_doc_scroll(cx);
+                    self.selected_document = Some(project_document_selection(first));
                 }
                 self.page = AppPage::Documentation;
                 self.document_location = Some(DocumentLocation::ProjectFolder(folder));
+                if self.selected_document != previous_document {
+                    self.reset_doc_scroll(cx);
+                }
                 self.record_current_document();
                 self.sync_menus(cx);
                 cx.notify();
@@ -2709,16 +3083,21 @@ impl RepoticsApp {
             return;
         }
         self.doc_include_subfolders = checked;
-        if let Some(DocumentLocation::ProjectFolder(folder)) = self.document_location.clone()
-            && let Some(SelectedDocument::Project(path)) = self.selected_document.clone()
-        {
-            let project_docs = self.project_snapshot.project_documents();
-            if !folder_has_direct_document(&project_docs, &folder)
-                || !document_in_folder(&path, &folder, checked)
-            {
-                self.document_location = Some(DocumentLocation::ProjectFolder(
-                    document_parent(&path).to_string(),
-                ));
+        if let Some(DocumentLocation::ProjectFolder(folder)) = self.document_location.clone() {
+            let selected_path = match &self.selected_document {
+                Some(SelectedDocument::ProjectDocument(path))
+                | Some(SelectedDocument::ProjectAdr(path)) => Some(path.clone()),
+                _ => None,
+            };
+            if let Some(path) = selected_path {
+                let project_markdown = self.project_snapshot.project_markdown_files();
+                if !folder_has_direct_markdown(&project_markdown, &folder)
+                    || !document_in_folder(&path, &folder, checked)
+                {
+                    self.document_location = Some(DocumentLocation::ProjectFolder(
+                        document_parent(&path).to_string(),
+                    ));
+                }
             }
         }
         self.record_current_document();
@@ -2745,13 +3124,21 @@ impl RepoticsApp {
         };
         match entry.clone() {
             VisitedDocument::Project { path, title } => {
-                if self
+                let kind = self
                     .project_snapshot
                     .file(&path)
-                    .is_some_and(|file| file.kind == ProjectFileKind::Document)
+                    .map(|file| file.kind)
+                    .filter(|kind| {
+                        matches!(kind, ProjectFileKind::Document | ProjectFileKind::Adr)
+                    });
+                if let Some(kind) = kind
                     && project_index::key_path(&project, &path).is_file()
                 {
-                    self.show_project_document(path, cx);
+                    match kind {
+                        ProjectFileKind::Document => self.show_project_document(path, cx),
+                        ProjectFileKind::Adr => self.show_project_adr(path, cx),
+                        _ => {}
+                    }
                 } else {
                     self.remove_visited_document(&entry);
                     self.notify(
@@ -2813,11 +3200,10 @@ impl RepoticsApp {
                 }
                 self.load_selected_workspace_to(
                     path,
-                    Some(AppPage::Documentation),
+                    Some(StartupPage::Documentation),
                     None,
                     false,
-                    Some(key.clone()),
-                    false,
+                    WorkspaceLoadTarget::Documentation(Some(key.clone())),
                     window,
                     cx,
                 );
@@ -2837,25 +3223,86 @@ impl RepoticsApp {
                     cx.notify();
                 }
             }
+            VisitedDocument::WorkspaceAdr {
+                workspace,
+                key,
+                title,
+                ..
+            } => {
+                let path = project_index::key_path(&project, &workspace);
+                if !path.is_file() {
+                    self.remove_visited_document(&entry);
+                    self.notify(
+                        format!("Workspace file no longer exists: {}", path.display()),
+                        Severity::Warning,
+                        cx,
+                    );
+                    self.prune_recent_documents();
+                    self.reconcile_documentation_state(cx);
+                    cx.notify();
+                    return;
+                }
+                let is_current = self.selected_workspace.as_deref() == Some(path.as_path())
+                    && self.workspace.is_some();
+                if is_current {
+                    if self.workspace.as_ref().is_some_and(|workspace| {
+                        workspace
+                            .decisions
+                            .iter()
+                            .any(|decision| decision.key == key)
+                    }) {
+                        self.decision_filter = None;
+                        self.show_workspace_adr(key, cx);
+                    } else {
+                        self.remove_visited_document(&entry);
+                        self.notify(
+                            format!("Document no longer exists: {title}"),
+                            Severity::Warning,
+                            cx,
+                        );
+                        self.prune_recent_documents();
+                        self.reconcile_documentation_state(cx);
+                        cx.notify();
+                    }
+                    return;
+                }
+                if self.edit_mode && self.dirty.load(Ordering::Relaxed) {
+                    self.notify(
+                        "Save or discard layout changes before opening another workspace file.",
+                        Severity::Warning,
+                        cx,
+                    );
+                    return;
+                }
+                self.load_selected_workspace_to(
+                    path,
+                    Some(StartupPage::Documentation),
+                    None,
+                    false,
+                    WorkspaceLoadTarget::Adrs(Some(key.clone())),
+                    window,
+                    cx,
+                );
+                if self.load_error.is_some() {
+                    return;
+                }
+                let remains = self.workspace.as_ref().is_some_and(|workspace| {
+                    workspace
+                        .decisions
+                        .iter()
+                        .any(|decision| decision.key == key)
+                });
+                if !remains {
+                    self.remove_visited_document(&entry);
+                    self.notify(
+                        format!("Document no longer exists: {title}"),
+                        Severity::Warning,
+                        cx,
+                    );
+                    cx.notify();
+                }
+            }
         }
-    }
-
-    fn show_workspace_decision(&mut self, key: String, cx: &mut Context<Self>) {
-        self.page = AppPage::Decisions;
-        self.selected_decision = Some(SelectedDecision::Workspace(key));
-        self.decision_scroll.set_offset(point(px(0.0), px(0.0)));
-        self.doc_toc_open = false;
-        self.sync_menus(cx);
-        cx.notify();
-    }
-
-    fn show_project_adr(&mut self, path: String, cx: &mut Context<Self>) {
-        self.page = AppPage::Decisions;
-        self.selected_decision = Some(SelectedDecision::Project(path));
-        self.decision_scroll.set_offset(point(px(0.0), px(0.0)));
-        self.doc_toc_open = false;
-        self.sync_menus(cx);
-        cx.notify();
     }
 
     fn toggle_doc_toc_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2883,6 +3330,7 @@ impl RepoticsApp {
 
     fn set_decision_filter(&mut self, value: String, cx: &mut Context<Self>) {
         self.decision_filter = if value.is_empty() { None } else { Some(value) };
+        self.reconcile_documentation_state(cx);
         cx.notify();
     }
 
@@ -2912,7 +3360,7 @@ impl RepoticsApp {
                     .map(|decision| decision.key.clone())
                 {
                     self.decision_filter = None;
-                    self.show_workspace_decision(decision_key, cx);
+                    self.show_workspace_adr(decision_key, cx);
                     return;
                 }
                 if let Some(anchor) = self.heading_anchor_for_fragment(fragment) {
@@ -3006,45 +3454,37 @@ impl RepoticsApp {
     }
 
     fn current_document_body(&self) -> Option<String> {
-        let workspace_sections: &[DocSection] = self
-            .workspace
-            .as_ref()
-            .map(|workspace| workspace.sections.as_slice())
-            .unwrap_or(&[]);
-        let project_docs = self.project_snapshot.project_documents();
-        let selected_workspace = match &self.selected_document {
-            Some(SelectedDocument::Workspace(key)) => workspace_sections
-                .iter()
-                .find(|section| &section.key == key),
-            _ => None,
-        };
-        let selected_project = match &self.selected_document {
-            Some(SelectedDocument::Project(path)) => {
-                project_docs.iter().copied().find(|doc| &doc.path == path)
+        match &self.selected_document {
+            Some(SelectedDocument::WorkspaceSection(key)) => {
+                self.workspace.as_ref().and_then(|workspace| {
+                    workspace
+                        .sections
+                        .iter()
+                        .find(|section| &section.key == key)
+                        .map(|section| section.content.clone())
+                })
             }
-            _ => None,
-        };
-        let (selected_workspace, selected_project) =
-            if selected_workspace.is_some() || selected_project.is_some() {
-                (selected_workspace, selected_project)
-            } else if let Some(section) = workspace_sections.first() {
-                (Some(section), None)
-            } else {
-                (None, project_docs.first().copied())
-            };
-        if let Some(section) = selected_workspace {
-            return Some(document::without_leading_heading(&section.content));
+            Some(SelectedDocument::WorkspaceAdr(key)) => {
+                self.workspace.as_ref().and_then(|workspace| {
+                    workspace
+                        .decisions
+                        .iter()
+                        .find(|decision| &decision.key == key)
+                        .map(|decision| decision.content.clone())
+                })
+            }
+            Some(SelectedDocument::ProjectDocument(path))
+            | Some(SelectedDocument::ProjectAdr(path)) => {
+                let project_dir = self
+                    .project_dir
+                    .as_deref()
+                    .unwrap_or_else(|| Path::new("."));
+                let file_path = project_index::key_path(project_dir, path);
+                let content = std::fs::read_to_string(file_path).ok()?;
+                Some(document::parse_document(&content, None, path).body)
+            }
+            None => None,
         }
-        if let Some(doc) = selected_project {
-            let project_dir = self
-                .project_dir
-                .as_deref()
-                .unwrap_or_else(|| Path::new("."));
-            let path = project_index::key_path(project_dir, &doc.path);
-            let content = std::fs::read_to_string(path).ok()?;
-            return Some(document::project_document_parts(&content, &doc.path).1);
-        }
-        None
     }
 
     fn heading_anchor_for_fragment(&self, fragment: &str) -> Option<SharedString> {
@@ -3055,8 +3495,8 @@ impl RepoticsApp {
 
     fn find_decision(&self, number: &str) -> Option<&Decision> {
         let workspace = self.workspace.as_ref()?;
-        if self.page == AppPage::Decisions
-            && let Some(SelectedDecision::Workspace(key)) = &self.selected_decision
+        if self.page == AppPage::Documentation
+            && let Some(SelectedDocument::WorkspaceAdr(key)) = &self.selected_document
             && let Some(current) = workspace
                 .decisions
                 .iter()
@@ -3133,8 +3573,7 @@ impl RepoticsApp {
     fn header(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let colors = theme.colors.clone();
-        let has_docs = self.has_documentation();
-        let has_decisions = self.has_decisions();
+        let has_docs = self.has_reader_documents();
         let active_slug = self.page.slug();
         let mut tab_entries: Vec<(&'static str, ApplicationCommand)> =
             vec![("dashboard", ApplicationCommand::Dashboard)];
@@ -3143,9 +3582,6 @@ impl RepoticsApp {
         }
         if has_docs {
             tab_entries.push(("docs", ApplicationCommand::Documentation));
-        }
-        if has_decisions {
-            tab_entries.push(("adrs", ApplicationCommand::Decisions));
         }
         let tab_items: Vec<AnyElement> = tab_entries
             .into_iter()
@@ -3632,8 +4068,14 @@ impl RepoticsApp {
             .as_ref()
             .map(|workspace| workspace.sections.as_slice())
             .unwrap_or(&[]);
-        let project_docs = self.project_snapshot.project_documents();
-        if workspace_sections.is_empty() && project_docs.is_empty() {
+        let workspace_adrs: &[Decision] = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.decisions.as_slice())
+            .unwrap_or(&[]);
+        let project_markdown = self.project_snapshot.project_markdown_files();
+        if workspace_sections.is_empty() && workspace_adrs.is_empty() && project_markdown.is_empty()
+        {
             return div()
                 .size_full()
                 .flex()
@@ -3645,22 +4087,10 @@ impl RepoticsApp {
                         IconName::BookOpen,
                         "No documentation in this project",
                     )
-                    .body("Add Markdown files to the project or documentation sections to workspace.json."),
+                    .body("Add Markdown files to the project or documentation sections and ADRs to the workspace."),
                 )
                 .into_any_element();
         }
-        let selected_workspace = match &self.selected_document {
-            Some(SelectedDocument::Workspace(key)) => workspace_sections
-                .iter()
-                .find(|section| &section.key == key),
-            _ => None,
-        };
-        let selected_project = match &self.selected_document {
-            Some(SelectedDocument::Project(path)) => {
-                project_docs.iter().copied().find(|doc| &doc.path == path)
-            }
-            _ => None,
-        };
         let project_dir = self
             .project_dir
             .as_deref()
@@ -3669,45 +4099,55 @@ impl RepoticsApp {
             .workspace
             .as_ref()
             .map(|workspace| workspace_file_label(project_dir, &workspace.path));
-        let explicit_workspace_location = workspace_label.as_deref().is_some_and(|label| {
-            matches!(
-                &self.document_location,
-                Some(DocumentLocation::WorkspaceFile(current)) if current == label
-            )
-        });
-        let (selected_workspace, selected_project) =
-            if selected_workspace.is_some() || selected_project.is_some() {
-                (selected_workspace, selected_project)
-            } else if let Some(section) = workspace_sections.first() {
-                (Some(section), None)
-            } else if explicit_workspace_location {
-                (None, None)
-            } else {
-                (None, project_docs.first().copied())
-            };
-        let selected_key = selected_workspace
-            .map(|section| SelectedDocument::Workspace(section.key.clone()))
-            .or_else(|| selected_project.map(|doc| SelectedDocument::Project(doc.path.clone())));
-
-        let location = match (selected_workspace, selected_project) {
-            (Some(_), _) => match &workspace_label {
-                Some(label) => DocumentLocation::WorkspaceFile(label.clone()),
+        let selected_document = self
+            .selected_document
+            .clone()
+            .filter(|document| match document {
+                SelectedDocument::WorkspaceSection(key) => {
+                    workspace_sections.iter().any(|section| &section.key == key)
+                }
+                SelectedDocument::WorkspaceAdr(key) => {
+                    workspace_adrs.iter().any(|decision| &decision.key == key)
+                }
+                SelectedDocument::ProjectDocument(path) => project_markdown
+                    .iter()
+                    .any(|file| file.kind == ProjectFileKind::Document && &file.path == path),
+                SelectedDocument::ProjectAdr(path) => project_markdown
+                    .iter()
+                    .any(|file| file.kind == ProjectFileKind::Adr && &file.path == path),
+            });
+        let location = match &selected_document {
+            Some(SelectedDocument::WorkspaceSection(_)) => match workspace_label.clone() {
+                Some(label) => DocumentLocation::WorkspaceFile(label),
                 None => return div().into_any_element(),
             },
-            (_, Some(doc)) => DocumentLocation::ProjectFolder(match &self.document_location {
-                Some(DocumentLocation::ProjectFolder(folder))
-                    if folder_has_direct_document(&project_docs, folder)
-                        && document_in_folder(&doc.path, folder, self.doc_include_subfolders) =>
-                {
-                    folder.clone()
-                }
-                _ => document_parent(&doc.path).to_string(),
-            }),
-            (None, None) => match &self.document_location {
+            Some(SelectedDocument::WorkspaceAdr(_)) => match workspace_label.clone() {
+                Some(label) => DocumentLocation::WorkspaceAdrs(label),
+                None => return div().into_any_element(),
+            },
+            Some(SelectedDocument::ProjectDocument(path))
+            | Some(SelectedDocument::ProjectAdr(path)) => {
+                let folder = match &self.document_location {
+                    Some(DocumentLocation::ProjectFolder(folder))
+                        if folder_has_direct_markdown(&project_markdown, folder)
+                            && document_in_folder(path, folder, self.doc_include_subfolders) =>
+                    {
+                        folder.clone()
+                    }
+                    _ => document_parent(path).to_string(),
+                };
+                DocumentLocation::ProjectFolder(folder)
+            }
+            None => match &self.document_location {
                 Some(DocumentLocation::WorkspaceFile(label))
                     if workspace_label.as_deref() == Some(label.as_str()) =>
                 {
                     DocumentLocation::WorkspaceFile(label.clone())
+                }
+                Some(DocumentLocation::WorkspaceAdrs(label))
+                    if workspace_label.as_deref() == Some(label.as_str()) =>
+                {
+                    DocumentLocation::WorkspaceAdrs(label.clone())
                 }
                 _ => return div().into_any_element(),
             },
@@ -3715,14 +4155,27 @@ impl RepoticsApp {
         let sidebar = self.docs_sidebar(
             project_dir,
             workspace_sections,
-            &project_docs,
+            workspace_adrs,
+            &project_markdown,
             &location,
-            selected_key.as_ref(),
+            selected_document.as_ref(),
             cx,
         );
         let theme = cx.theme();
         let colors = theme.colors.clone();
-        if selected_workspace.is_none() && selected_project.is_none() {
+        let Some(selected_document) = selected_document else {
+            let (id, icon, title) = match &location {
+                DocumentLocation::WorkspaceAdrs(_) => (
+                    "no-workspace-adrs",
+                    IconName::GitBranch,
+                    "No ADRs in this workspace",
+                ),
+                _ => (
+                    "no-workspace-docs",
+                    IconName::BookOpen,
+                    "No explicit documentation in this workspace",
+                ),
+            };
             let main = div()
                 .flex_1()
                 .min_w_0()
@@ -3732,12 +4185,8 @@ impl RepoticsApp {
                 .justify_center()
                 .bg(colors.bg)
                 .child(
-                    EmptyState::new(
-                        "no-workspace-docs",
-                        IconName::BookOpen,
-                        "No explicit documentation in this workspace",
-                    )
-                    .body("Select another workspace file or a project directory."),
+                    EmptyState::new(id, icon, title)
+                        .body("Select another workspace file or a project directory."),
                 );
             return div()
                 .size_full()
@@ -3746,76 +4195,197 @@ impl RepoticsApp {
                 .child(sidebar)
                 .child(main)
                 .into_any_element();
-        }
-        let (scope_label, title, body, base, source_file, render_key): (
+        };
+        let (
+            label,
+            title,
+            body,
+            base,
+            source_file,
+            render_key,
+            adr_number,
+            status,
+            date,
+            toc_allowed,
+        ): (
             String,
             String,
             String,
             Arc<Path>,
             Option<PathBuf>,
             String,
-        ) = if let Some(section) = selected_workspace {
-            let base: Arc<Path> = self
-                .workspace
-                .as_ref()
-                .and_then(|workspace| workspace.path.parent())
-                .map(Arc::from)
-                .unwrap_or_else(|| Arc::from(Path::new(".")));
-            let source_file = self
-                .workspace
-                .as_ref()
-                .map(|workspace| workspace.path.clone());
-            (
-                section.scope_label.clone(),
-                section.title.clone(),
-                document::without_leading_heading(&section.content),
-                base,
-                source_file,
-                format!("workspace-{}", section.key),
-            )
-        } else if let Some(doc) = selected_project {
-            let path = project_index::key_path(project_dir, &doc.path);
-            let base: Arc<Path> = path
-                .parent()
-                .map(Arc::from)
-                .unwrap_or_else(|| Arc::from(Path::new(".")));
-            match std::fs::read_to_string(&path) {
-                Ok(content) => {
-                    let (document_title, body) =
-                        document::project_document_parts(&content, &doc.path);
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            bool,
+        ) = match selected_document {
+            SelectedDocument::WorkspaceSection(key) => {
+                let Some(section) = workspace_sections.iter().find(|section| section.key == key)
+                else {
+                    return div().into_any_element();
+                };
+                let Some(workspace) = self.workspace.as_ref() else {
+                    return div().into_any_element();
+                };
+                let base: Arc<Path> = workspace
+                    .path
+                    .parent()
+                    .map(Arc::from)
+                    .unwrap_or_else(|| Arc::from(Path::new(".")));
+                (
+                    section.scope_label.clone(),
+                    section.title.clone(),
+                    section.content.clone(),
+                    base,
+                    Some(workspace.path.clone()),
+                    format!("workspace-section-{}", section.key),
+                    None,
+                    nonempty_text(section.status.as_deref()),
+                    nonempty_text(section.date.as_deref()),
+                    true,
+                )
+            }
+            SelectedDocument::WorkspaceAdr(key) => {
+                let Some(decision) = workspace_adrs.iter().find(|decision| decision.key == key)
+                else {
+                    return div().into_any_element();
+                };
+                let Some(workspace) = self.workspace.as_ref() else {
+                    return div().into_any_element();
+                };
+                let base: Arc<Path> = workspace
+                    .path
+                    .parent()
+                    .map(Arc::from)
+                    .unwrap_or_else(|| Arc::from(Path::new(".")));
+                (
+                    decision.scope_label.clone(),
+                    decision.title.clone(),
+                    decision.content.clone(),
+                    base,
+                    Some(workspace.path.clone()),
+                    format!("workspace-adr-{}", decision.key),
+                    (!decision.number.trim().is_empty()).then(|| decision.number.clone()),
+                    Some(if decision.status.trim().is_empty() {
+                        "Draft".to_string()
+                    } else {
+                        decision.status.trim().to_string()
+                    }),
+                    nonempty_text(Some(decision.date.as_str())),
+                    false,
+                )
+            }
+            SelectedDocument::ProjectDocument(path) | SelectedDocument::ProjectAdr(path) => {
+                let Some(file) = project_markdown.iter().find(|file| file.path == path) else {
+                    return div().into_any_element();
+                };
+                let is_adr = file.kind == ProjectFileKind::Adr;
+                let file_path = project_index::key_path(project_dir, &file.path);
+                let content = match std::fs::read_to_string(&file_path) {
+                    Ok(content) => content,
+                    Err(error) => {
+                        return div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .p_8()
+                            .child(
+                                ErrorView::new(
+                                    if is_adr {
+                                        "project-adr-error"
+                                    } else {
+                                        "project-document-error"
+                                    },
+                                    IconName::TriangleAlert,
+                                    if is_adr {
+                                        "Could not read project ADR"
+                                    } else {
+                                        "Could not read project document"
+                                    },
+                                )
+                                .detail(format!("{}: {error}", file_path.display())),
+                            )
+                            .into_any_element();
+                    }
+                };
+                let parsed = document::parse_document(&content, None, &file.path);
+                let base: Arc<Path> = file_path
+                    .parent()
+                    .map(Arc::from)
+                    .unwrap_or_else(|| Arc::from(Path::new(".")));
+                if is_adr {
+                    let number = nonempty_text(parsed.front_matter.adr.as_deref())
+                        .or_else(|| nonempty_text(file.adr_number.as_deref()))
+                        .or_else(|| document::adr_number(&file.path));
+                    (
+                        "Project ADR".to_string(),
+                        parsed.title,
+                        parsed.body,
+                        base,
+                        Some(file_path),
+                        format!("project-{}", file.path),
+                        number,
+                        nonempty_text(parsed.front_matter.status.as_deref()),
+                        nonempty_text(parsed.front_matter.date.as_deref()),
+                        false,
+                    )
+                } else {
                     (
                         "Project document".to_string(),
-                        document_title,
-                        body,
+                        parsed.title,
+                        parsed.body,
                         base,
-                        Some(path),
-                        format!("project-{}", doc.path),
+                        Some(file_path),
+                        format!("project-{}", file.path),
+                        None,
+                        nonempty_text(parsed.front_matter.status.as_deref()),
+                        nonempty_text(parsed.front_matter.date.as_deref()),
+                        true,
                     )
                 }
-                Err(error) => {
-                    return div()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_8()
-                        .child(
-                            ErrorView::new(
-                                "project-document-error",
-                                IconName::TriangleAlert,
-                                "Could not read project document",
-                            )
-                            .detail(format!("{}: {error}", path.display())),
-                        )
-                        .into_any_element();
-                }
             }
-        } else {
-            return div().into_any_element();
         };
 
+        let mut badges: Vec<AnyElement> = Vec::new();
+        if let Some(number) = nonempty_text(adr_number.as_deref()) {
+            badges.push(
+                Badge::new(format!("ADR {}", decision_number(&number)))
+                    .tone(Tone::Neutral)
+                    .into_any_element(),
+            );
+        }
+        if let Some(status) = nonempty_text(status.as_deref()) {
+            badges.push(
+                Badge::new(status.clone())
+                    .tone(status_tone(&status))
+                    .dot()
+                    .into_any_element(),
+            );
+        }
+        if let Some(date) = nonempty_text(date.as_deref()) {
+            let date = date_only(&date);
+            if !date.is_empty() {
+                badges.push(
+                    div()
+                        .text_size(theme.text_size(TextSize::Sm))
+                        .text_color(colors.fg_subtle)
+                        .child(date)
+                        .into_any_element(),
+                );
+            }
+        }
+        let badge_row = (!badges.is_empty()).then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .children(badges)
+                .into_any_element()
+        });
+
         let outline = ely_gpui_component::documents::outline(&body);
-        let toc_available = !outline.is_empty();
+        let toc_available = toc_allowed && !outline.is_empty();
         let wide = window.viewport_size().width >= px(DOCS_RAIL_BREAKPOINT);
         let narrow = !wide;
 
@@ -3836,8 +4406,9 @@ impl RepoticsApp {
                     .text_size(theme.text_size(TextSize::Xs))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(colors.fg_subtle)
-                    .child(scope_label),
+                    .child(label),
             )
+            .when_some(badge_row, |block, badges| block.child(badges))
             .child(
                 div()
                     .text_size(theme.text_size(TextSize::Xxl))
@@ -4012,372 +4583,6 @@ impl RepoticsApp {
             .into_any_element()
     }
 
-    fn decisions_page(&self, cx: &mut Context<Self>) -> AnyElement {
-        let workspace = self.workspace.as_ref();
-        let workspace_decisions: &[Decision] = workspace
-            .map(|workspace| workspace.decisions.as_slice())
-            .unwrap_or(&[]);
-        let project_adrs = self.project_snapshot.project_adrs();
-        if workspace_decisions.is_empty() && project_adrs.is_empty() {
-            return div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    EmptyState::new(
-                        "no-decisions",
-                        IconName::GitBranch,
-                        "No ADRs in this project",
-                    )
-                    .body("ADRs appear here from the loaded workspace, or from Markdown under an adr directory when the workspace has none."),
-                )
-                .into_any_element();
-        }
-        let theme = cx.theme();
-        let colors = theme.colors.clone();
-        let filtered: Vec<&Decision> = workspace_decisions
-            .iter()
-            .filter(|decision| {
-                self.decision_filter
-                    .as_deref()
-                    .is_none_or(|scope| decision.scope_key == scope)
-            })
-            .collect();
-        let workspace_adrs_active = !workspace_decisions.is_empty();
-        let explicit_workspace = match &self.selected_decision {
-            Some(SelectedDecision::Workspace(key)) => filtered
-                .iter()
-                .copied()
-                .find(|decision| &decision.key == key),
-            _ => None,
-        };
-        let explicit_project = match &self.selected_decision {
-            Some(SelectedDecision::Project(path)) => {
-                project_adrs.iter().copied().find(|adr| &adr.path == path)
-            }
-            _ => None,
-        };
-        let (selected_workspace, selected_project) = if workspace_adrs_active {
-            if let Some(adr) = explicit_project {
-                (None, Some(adr))
-            } else if let Some(decision) = explicit_workspace {
-                (Some(decision), None)
-            } else {
-                (filtered.first().copied(), None)
-            }
-        } else if let Some(adr) = explicit_project.or_else(|| project_adrs.first().copied()) {
-            (None, Some(adr))
-        } else {
-            (None, None)
-        };
-        let selected_key = selected_workspace
-            .map(|decision| SelectedDecision::Workspace(decision.key.clone()))
-            .or_else(|| selected_project.map(|adr| SelectedDecision::Project(adr.path.clone())));
-
-        let scopes: Vec<&str> = {
-            let mut seen = Vec::new();
-            for decision in workspace_decisions {
-                if !seen.contains(&decision.scope_key.as_str()) {
-                    seen.push(decision.scope_key.as_str());
-                }
-            }
-            seen
-        };
-        let scope_choices: Vec<Choice> =
-            std::iter::once(Choice::new("", "All documentation scopes"))
-                .chain(scopes.iter().map(|scope| {
-                    let label = workspace_decisions
-                        .iter()
-                        .find(|decision| decision.scope_key == *scope)
-                        .map(|decision| decision.scope_label.clone())
-                        .unwrap_or_else(|| (*scope).to_string());
-                    Choice::new((*scope).to_string(), label)
-                }))
-                .collect();
-
-        let filter_value = self.decision_filter.clone().unwrap_or_default();
-        let filter_control = (scopes.len() > 1).then(|| {
-            Select::new("decision-scope-filter", scope_choices)
-                .selected(filter_value)
-                .placeholder("All documentation scopes")
-                .size(ControlSize::Sm)
-                .on_change(cx.listener(|this, value: &SharedString, _, cx| {
-                    this.set_decision_filter(value.to_string(), cx);
-                }))
-        });
-
-        let workspace_rows: Vec<AnyElement> = filtered
-            .iter()
-            .enumerate()
-            .map(|(index, decision)| {
-                let key = decision.key.clone();
-                ListItem::new(
-                    ("decision-row", index),
-                    format!("{}  {}", decision_number(&decision.number), decision.title),
-                )
-                .description(decision.scope_label.clone())
-                .selected(selected_key == Some(SelectedDecision::Workspace(decision.key.clone())))
-                .trailing(
-                    Badge::new(if decision.status.trim().is_empty() {
-                        "Draft"
-                    } else {
-                        decision.status.as_str()
-                    })
-                    .tone(status_tone(&decision.status))
-                    .dot(),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.show_workspace_decision(key.clone(), cx);
-                }))
-                .into_any_element()
-            })
-            .collect();
-        let project_rows: Vec<AnyElement> = project_adrs
-            .iter()
-            .enumerate()
-            .map(|(index, adr)| {
-                let path = adr.path.clone();
-                let title = if adr.title.trim().is_empty() {
-                    Path::new(&adr.path)
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or(&adr.path)
-                        .to_string()
-                } else {
-                    adr.title.clone()
-                };
-                let mut row = ListItem::new(("project-adr-row", index), title)
-                    .description(adr.path.clone())
-                    .selected(selected_key == Some(SelectedDecision::Project(adr.path.clone())))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.show_project_adr(path.clone(), cx);
-                    }));
-                if let Some(number) = &adr.adr_number {
-                    row = row.trailing(
-                        Badge::new(format!("ADR {}", decision_number(number))).tone(Tone::Neutral),
-                    );
-                }
-                row.into_any_element()
-            })
-            .collect();
-
-        let (rows, total) = if workspace_adrs_active {
-            (workspace_rows, filtered.len())
-        } else {
-            (project_rows, project_adrs.len())
-        };
-        let list = div().flex().flex_col().gap_0p5().p_2().children(rows);
-
-        let sidebar = div()
-            .w(px(360.0))
-            .flex_none()
-            .flex()
-            .flex_col()
-            .border_r_1()
-            .border_color(colors.border)
-            .bg(colors.bg)
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(theme.text_size(TextSize::Sm))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("ADRs"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(theme.text_size(TextSize::Xs))
-                                    .text_color(colors.fg_subtle)
-                                    .child(total.to_string()),
-                            ),
-                    )
-                    .when_some(filter_control, |header, control| header.child(control)),
-            )
-            .child(
-                ScrollArea::new("decisions-list-scroll")
-                    .vertical()
-                    .flex_1()
-                    .min_h_0()
-                    .child(list),
-            );
-
-        let project_dir = self
-            .project_dir
-            .as_deref()
-            .unwrap_or_else(|| Path::new("."));
-        let (badges, title, body, base, source_file, render_key): (
-            Option<AnyElement>,
-            String,
-            String,
-            Arc<Path>,
-            Option<PathBuf>,
-            String,
-        ) = if let Some(decision) = selected_workspace {
-            let workspace = workspace.expect("workspace decision requires a workspace");
-            let base: Arc<Path> = workspace
-                .path
-                .parent()
-                .map(Arc::from)
-                .unwrap_or_else(|| Arc::from(Path::new(".")));
-            let mut badge_row = div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(
-                    Badge::new(format!("ADR {}", decision_number(&decision.number)))
-                        .tone(Tone::Neutral),
-                )
-                .child(
-                    Badge::new(if decision.status.trim().is_empty() {
-                        "Draft"
-                    } else {
-                        decision.status.as_str()
-                    })
-                    .tone(status_tone(&decision.status))
-                    .dot(),
-                );
-            if !decision.date.trim().is_empty() {
-                badge_row = badge_row.child(
-                    div()
-                        .text_size(theme.text_size(TextSize::Sm))
-                        .text_color(colors.fg_subtle)
-                        .child(date_only(&decision.date)),
-                );
-            }
-            (
-                Some(badge_row.into_any_element()),
-                decision.title.clone(),
-                document::without_leading_heading(&decision.content),
-                base,
-                Some(workspace.path.clone()),
-                format!("workspace-{}", decision.key),
-            )
-        } else if let Some(adr) = selected_project {
-            let path = project_index::key_path(project_dir, &adr.path);
-            let base: Arc<Path> = path
-                .parent()
-                .map(Arc::from)
-                .unwrap_or_else(|| Arc::from(Path::new(".")));
-            match std::fs::read_to_string(&path) {
-                Ok(content) => {
-                    let (document_title, body) =
-                        document::project_document_parts(&content, &adr.path);
-                    let badges = adr.adr_number.as_ref().map(|number| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                Badge::new(format!("ADR {}", decision_number(number)))
-                                    .tone(Tone::Neutral),
-                            )
-                            .into_any_element()
-                    });
-                    (
-                        badges,
-                        document_title,
-                        body,
-                        base,
-                        Some(path),
-                        format!("project-{}", adr.path),
-                    )
-                }
-                Err(error) => {
-                    return div()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_8()
-                        .child(
-                            ErrorView::new(
-                                "project-adr-error",
-                                IconName::TriangleAlert,
-                                "Could not read project ADR",
-                            )
-                            .detail(format!("{}: {error}", path.display())),
-                        )
-                        .into_any_element();
-                }
-            }
-        } else {
-            return div().into_any_element();
-        };
-
-        let source_for_link = source_file.clone();
-        let content = MarkdownRenderer::new(format!("decision-markdown-{render_key}"), body)
-            .base(base)
-            .on_link(cx.listener(move |this, url, window, cx| {
-                this.open_markdown_link(url, source_for_link.clone(), window, cx);
-            }));
-
-        let main = div()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .bg(colors.bg)
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .px(px(32.0))
-                    .pt(px(24.0))
-                    .pb(px(16.0))
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .when_some(badges, |header, badges| header.child(badges))
-                    .child(
-                        div()
-                            .text_size(theme.text_size(TextSize::Xxl))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(colors.fg)
-                            .child(title),
-                    ),
-            )
-            .child(
-                ScrollArea::new("decision-scroll")
-                    .vertical()
-                    .track_scroll(&self.decision_scroll)
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(860.0))
-                            .mx_auto()
-                            .px(px(32.0))
-                            .py(px(24.0))
-                            .child(content),
-                    ),
-            );
-
-        div()
-            .size_full()
-            .flex()
-            .min_h_0()
-            .child(sidebar)
-            .child(main)
-            .into_any_element()
-    }
-
     fn workspace_selector(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let project = self.project_dir.as_deref()?;
         if self.workspace_files.len() <= 1 {
@@ -4432,11 +4637,16 @@ impl RepoticsApp {
         &self,
         project_dir: &Path,
         workspace_sections: &[DocSection],
-        project_docs: &[&project_index::ProjectFile],
+        workspace_adrs: &[Decision],
+        project_markdown: &[&project_index::ProjectFile],
         location: &DocumentLocation,
         selected_key: Option<&SelectedDocument>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let scope_filter = match location {
+            DocumentLocation::WorkspaceAdrs(_) => self.workspace_scope_filter(workspace_adrs, cx),
+            _ => None,
+        };
         let theme = cx.theme();
         let colors = theme.colors.clone();
         let (location_count, location_rows): (usize, Vec<AnyElement>) = match location {
@@ -4451,7 +4661,9 @@ impl RepoticsApp {
                             .description(section.scope_label.clone())
                             .selected(
                                 selected_key
-                                    == Some(&SelectedDocument::Workspace(section.key.clone())),
+                                    == Some(&SelectedDocument::WorkspaceSection(
+                                        section.key.clone(),
+                                    )),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.show_workspace_document(key.clone(), cx);
@@ -4460,23 +4672,88 @@ impl RepoticsApp {
                     })
                     .collect(),
             ),
+            DocumentLocation::WorkspaceAdrs(_) => {
+                let filtered: Vec<&Decision> = workspace_adrs
+                    .iter()
+                    .filter(|decision| {
+                        self.decision_filter
+                            .as_deref()
+                            .is_none_or(|scope| decision.scope_key == scope)
+                    })
+                    .collect();
+                let count = filtered.len();
+                let rows = filtered
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, decision)| {
+                        let key = decision.key.clone();
+                        let status = if decision.status.trim().is_empty() {
+                            "Draft".to_string()
+                        } else {
+                            decision.status.clone()
+                        };
+                        ListItem::new(
+                            ("workspace-adr-row", index),
+                            format!("{}  {}", decision_number(&decision.number), decision.title),
+                        )
+                        .description(decision.scope_label.clone())
+                        .selected(
+                            selected_key
+                                == Some(&SelectedDocument::WorkspaceAdr(decision.key.clone())),
+                        )
+                        .trailing(Badge::new(status.clone()).tone(status_tone(&status)).dot())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.show_workspace_adr(key.clone(), cx);
+                        }))
+                        .into_any_element()
+                    })
+                    .collect();
+                (count, rows)
+            }
             DocumentLocation::ProjectFolder(folder) => {
-                let docs = folder_documents(project_docs, folder, self.doc_include_subfolders);
-                let count = docs.len();
-                let rows = docs
+                let files = folder_markdown(project_markdown, folder, self.doc_include_subfolders);
+                let count = files.len();
+                let rows = files
                     .into_iter()
                     .enumerate()
                     .map(|(index, file)| {
                         let path = file.path.clone();
-                        ListItem::new(("project-doc-row", index), file.path.clone())
-                            .description(file.title.clone())
-                            .selected(
-                                selected_key == Some(&SelectedDocument::Project(file.path.clone())),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.show_project_document(path.clone(), cx);
-                            }))
-                            .into_any_element()
+                        if file.kind == ProjectFileKind::Adr {
+                            let title = if file.title.trim().is_empty() {
+                                file.path.clone()
+                            } else {
+                                file.title.clone()
+                            };
+                            let mut row = ListItem::new(("project-adr-row", index), title)
+                                .description(file.path.clone())
+                                .selected(
+                                    selected_key
+                                        == Some(&SelectedDocument::ProjectAdr(file.path.clone())),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.show_project_adr(path.clone(), cx);
+                                }));
+                            if let Some(number) = &file.adr_number {
+                                row = row.trailing(
+                                    Badge::new(format!("ADR {}", decision_number(number)))
+                                        .tone(Tone::Neutral),
+                                );
+                            }
+                            row.into_any_element()
+                        } else {
+                            ListItem::new(("project-doc-row", index), file.path.clone())
+                                .description(file.title.clone())
+                                .selected(
+                                    selected_key
+                                        == Some(&SelectedDocument::ProjectDocument(
+                                            file.path.clone(),
+                                        )),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.show_project_document(path.clone(), cx);
+                                }))
+                                .into_any_element()
+                        }
                     })
                     .collect();
                 (count, rows)
@@ -4514,6 +4791,30 @@ impl RepoticsApp {
                             });
                         resolved.unwrap_or_else(|| (title.clone(), scope.clone()))
                     }
+                    VisitedDocument::WorkspaceAdr {
+                        workspace: workspace_path,
+                        key,
+                        title,
+                        scope,
+                    } => {
+                        let resolved = self
+                            .workspace
+                            .as_ref()
+                            .filter(|workspace| {
+                                project_index::path_key(project_dir, &workspace.path)
+                                    == workspace_path.as_str()
+                            })
+                            .and_then(|workspace| {
+                                workspace
+                                    .decisions
+                                    .iter()
+                                    .find(|decision| &decision.key == key)
+                                    .map(|decision| {
+                                        (decision.title.clone(), decision.scope_label.clone())
+                                    })
+                            });
+                        resolved.unwrap_or_else(|| (title.clone(), scope.clone()))
+                    }
                     VisitedDocument::Project { path, title } => {
                         let resolved = self
                             .project_snapshot
@@ -4526,11 +4827,19 @@ impl RepoticsApp {
                 };
                 let selected = match (selected_key, entry) {
                     (
-                        Some(SelectedDocument::Workspace(selected)),
+                        Some(SelectedDocument::WorkspaceSection(selected)),
                         VisitedDocument::Workspace { key, .. },
                     ) => selected == key,
                     (
-                        Some(SelectedDocument::Project(selected)),
+                        Some(SelectedDocument::WorkspaceAdr(selected)),
+                        VisitedDocument::WorkspaceAdr { key, .. },
+                    ) => selected == key,
+                    (
+                        Some(SelectedDocument::ProjectDocument(selected)),
+                        VisitedDocument::Project { path, .. },
+                    )
+                    | (
+                        Some(SelectedDocument::ProjectAdr(selected)),
                         VisitedDocument::Project { path, .. },
                     ) => selected == path,
                     _ => false,
@@ -4553,8 +4862,13 @@ impl RepoticsApp {
             workspace_files.push(workspace.path.clone());
             project::sort_workspace_files(&mut workspace_files);
         }
-        let mut tree_nodes = workspace_file_tree_nodes(project_dir, &workspace_files);
-        tree_nodes.extend(project_folder_tree_nodes(project_dir, project_docs));
+        let loaded_workspace = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.path.as_path());
+        let mut tree_nodes =
+            workspace_file_tree_nodes(project_dir, &workspace_files, loaded_workspace);
+        tree_nodes.extend(project_folder_tree_nodes(project_dir, project_markdown));
         let location_select = TreeSelect::new("documentation-location-select", tree_nodes)
             .selected(document_location_key(location))
             .placeholder("Select documentation location")
@@ -4571,20 +4885,27 @@ impl RepoticsApp {
             this.set_document_include_subfolders(checked, cx);
         }));
 
-        let location_pane = div().size_full().flex().flex_col().child(
-            ScrollArea::new("docs-list-scroll")
-                .vertical()
-                .flex_1()
-                .min_h_0()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_0p5()
-                        .p_2()
-                        .children(location_rows),
-                ),
-        );
+        let location_pane = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .when_some(scope_filter, |pane, filter| {
+                pane.child(div().flex_none().px(px(12.0)).pt(px(8.0)).child(filter))
+            })
+            .child(
+                ScrollArea::new("docs-list-scroll")
+                    .vertical()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .p_2()
+                            .children(location_rows),
+                    ),
+            );
         let history_content = if history_rows.is_empty() {
             div()
                 .px(px(20.0))
@@ -4676,6 +4997,45 @@ impl RepoticsApp {
             )
             .child(div().flex_1().min_h_0().flex().child(split))
             .into_any_element()
+    }
+
+    fn workspace_scope_filter(
+        &self,
+        workspace_adrs: &[Decision],
+        cx: &mut Context<Self>,
+    ) -> Option<Select> {
+        let scopes: Vec<&str> = {
+            let mut seen = Vec::new();
+            for decision in workspace_adrs {
+                if !seen.contains(&decision.scope_key.as_str()) {
+                    seen.push(decision.scope_key.as_str());
+                }
+            }
+            seen
+        };
+        if scopes.len() <= 1 {
+            return None;
+        }
+        let choices: Vec<Choice> = std::iter::once(Choice::new("", "All documentation scopes"))
+            .chain(scopes.iter().map(|scope| {
+                let label = workspace_adrs
+                    .iter()
+                    .find(|decision| decision.scope_key == *scope)
+                    .map(|decision| decision.scope_label.clone())
+                    .unwrap_or_else(|| (*scope).to_string());
+                Choice::new((*scope).to_string(), label)
+            }))
+            .collect();
+        let filter_value = self.decision_filter.clone().unwrap_or_default();
+        Some(
+            Select::new("decision-scope-filter", choices)
+                .selected(filter_value)
+                .placeholder("All documentation scopes")
+                .size(ControlSize::Sm)
+                .on_change(cx.listener(|this, value: &SharedString, _, cx| {
+                    this.set_decision_filter(value.to_string(), cx);
+                })),
+        )
     }
 
     fn workspace_meta_line(
@@ -5072,10 +5432,15 @@ fn workspace_counts(workspace: &LoadedWorkspace) -> WorkspaceCounts {
 }
 
 const WORKSPACE_LOCATION_PREFIX: &str = "workspace:";
+const WORKSPACE_ADRS_LOCATION_PREFIX: &str = "workspace-adrs:";
 const FOLDER_LOCATION_PREFIX: &str = "folder:";
 
 fn workspace_location_key(key: &str) -> String {
     format!("{WORKSPACE_LOCATION_PREFIX}{key}")
+}
+
+fn workspace_adrs_location_key(key: &str) -> String {
+    format!("{WORKSPACE_ADRS_LOCATION_PREFIX}{key}")
 }
 
 fn folder_location_key(path: &str) -> String {
@@ -5085,12 +5450,15 @@ fn folder_location_key(path: &str) -> String {
 fn document_location_key(location: &DocumentLocation) -> String {
     match location {
         DocumentLocation::WorkspaceFile(key) => workspace_location_key(key),
+        DocumentLocation::WorkspaceAdrs(key) => workspace_adrs_location_key(key),
         DocumentLocation::ProjectFolder(path) => folder_location_key(path),
     }
 }
 
 fn document_location_from_key(key: &str) -> Option<DocumentLocation> {
-    if let Some(section) = key.strip_prefix(WORKSPACE_LOCATION_PREFIX) {
+    if let Some(section) = key.strip_prefix(WORKSPACE_ADRS_LOCATION_PREFIX) {
+        Some(DocumentLocation::WorkspaceAdrs(section.to_string()))
+    } else if let Some(section) = key.strip_prefix(WORKSPACE_LOCATION_PREFIX) {
         Some(DocumentLocation::WorkspaceFile(section.to_string()))
     } else if let Some(folder) = key.strip_prefix(FOLDER_LOCATION_PREFIX) {
         Some(DocumentLocation::ProjectFolder(folder.to_string()))
@@ -5116,56 +5484,104 @@ fn document_in_folder(path: &str, folder: &str, include_subfolders: bool) -> boo
     }
 }
 
-fn folder_has_direct_document(docs: &[&project_index::ProjectFile], folder: &str) -> bool {
-    docs.iter()
+fn nonempty_text(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+fn folder_has_direct_markdown(files: &[&project_index::ProjectFile], folder: &str) -> bool {
+    files
+        .iter()
         .any(|file| document_parent(&file.path) == folder)
+}
+
+fn project_document_selection(file: &project_index::ProjectFile) -> SelectedDocument {
+    if file.kind == ProjectFileKind::Adr {
+        SelectedDocument::ProjectAdr(file.path.clone())
+    } else {
+        SelectedDocument::ProjectDocument(file.path.clone())
+    }
 }
 
 fn default_document_selection(
     workspace_label: Option<&str>,
     workspace_sections: &[DocSection],
-    project_docs: &[&project_index::ProjectFile],
+    workspace_adrs: &[&Decision],
+    project_markdown: &[&project_index::ProjectFile],
 ) -> Option<(SelectedDocument, DocumentLocation)> {
     if let (Some(section), Some(label)) = (workspace_sections.first(), workspace_label) {
         return Some((
-            SelectedDocument::Workspace(section.key.clone()),
+            SelectedDocument::WorkspaceSection(section.key.clone()),
             DocumentLocation::WorkspaceFile(label.to_string()),
         ));
     }
+    let project_docs: Vec<&project_index::ProjectFile> = project_markdown
+        .iter()
+        .copied()
+        .filter(|file| file.kind == ProjectFileKind::Document)
+        .collect();
     if let Some(file) = project_docs
         .iter()
         .find(|file| document_parent(&file.path).is_empty())
     {
         return Some((
-            SelectedDocument::Project(file.path.clone()),
+            project_document_selection(file),
             DocumentLocation::ProjectFolder(String::new()),
         ));
     }
-    project_docs.first().map(|file| {
-        (
-            SelectedDocument::Project(file.path.clone()),
+    if let Some(file) = project_docs.first() {
+        return Some((
+            project_document_selection(file),
             DocumentLocation::ProjectFolder(document_parent(&file.path).to_string()),
-        )
-    })
+        ));
+    }
+    if let (Some(adr), Some(label)) = (workspace_adrs.first(), workspace_label) {
+        return Some((
+            SelectedDocument::WorkspaceAdr(adr.key.clone()),
+            DocumentLocation::WorkspaceAdrs(label.to_string()),
+        ));
+    }
+    project_markdown
+        .iter()
+        .copied()
+        .find(|file| file.kind == ProjectFileKind::Adr)
+        .map(|file| {
+            (
+                project_document_selection(file),
+                DocumentLocation::ProjectFolder(document_parent(&file.path).to_string()),
+            )
+        })
 }
 
-fn folder_documents<'a>(
-    docs: &[&'a project_index::ProjectFile],
+fn folder_markdown<'a>(
+    files: &[&'a project_index::ProjectFile],
     folder: &str,
     include_subfolders: bool,
 ) -> Vec<&'a project_index::ProjectFile> {
-    docs.iter()
+    files
+        .iter()
         .copied()
         .filter(|file| document_in_folder(&file.path, folder, include_subfolders))
         .collect()
 }
 
-fn workspace_file_tree_nodes(project: &Path, files: &[PathBuf]) -> Vec<TreeNode> {
+fn workspace_file_tree_nodes(
+    project: &Path,
+    files: &[PathBuf],
+    loaded_workspace: Option<&Path>,
+) -> Vec<TreeNode> {
     files
         .iter()
         .map(|file| {
             let label = workspace_file_label(project, file);
-            TreeNode::new(workspace_location_key(&label), label)
+            let node = TreeNode::new(workspace_location_key(&label), label.clone());
+            if loaded_workspace.is_some_and(|loaded| loaded == file.as_path()) {
+                node.child(TreeNode::new(workspace_adrs_location_key(&label), "ADRs"))
+            } else {
+                node
+            }
         })
         .collect()
 }
@@ -5282,22 +5698,22 @@ fn project_directory_name(path: &Path) -> String {
 
 fn choose_initial_page(
     workspace: &LoadedWorkspace,
-    requested: Option<AppPage>,
+    requested: Option<StartupPage>,
     project_has_docs: bool,
-    project_has_decisions: bool,
+    project_has_adrs: bool,
 ) -> AppPage {
     let has_docs = !workspace.sections.is_empty() || project_has_docs;
-    let has_decisions = !workspace.decisions.is_empty() || project_has_decisions;
+    let has_adrs = !workspace.decisions.is_empty() || project_has_adrs;
+    let documents_available = has_docs || has_adrs;
     match requested {
-        Some(AppPage::Dashboard) => AppPage::Dashboard,
-        Some(AppPage::Documentation) if has_docs => AppPage::Documentation,
-        Some(AppPage::Decisions) if has_decisions => AppPage::Decisions,
-        Some(AppPage::Diagrams) if !workspace.views.is_empty() => AppPage::Diagrams,
+        Some(StartupPage::Dashboard) => AppPage::Dashboard,
+        Some(StartupPage::Diagrams) if !workspace.views.is_empty() => AppPage::Diagrams,
+        Some(StartupPage::Documentation | StartupPage::Adrs) if documents_available => {
+            AppPage::Documentation
+        }
         Some(_) if !workspace.views.is_empty() => AppPage::Diagrams,
-        Some(AppPage::Documentation) if has_decisions => AppPage::Decisions,
         _ if !workspace.views.is_empty() => AppPage::Diagrams,
-        _ if has_docs => AppPage::Documentation,
-        _ if has_decisions => AppPage::Decisions,
+        _ if documents_available => AppPage::Documentation,
         _ => AppPage::Diagrams,
     }
 }
@@ -5671,7 +6087,6 @@ impl Render for RepoticsApp {
                 AppPage::Dashboard => self.dashboard_page(cx),
                 AppPage::Diagrams => self.diagrams_page(window, cx),
                 AppPage::Documentation => self.docs_page(window, cx),
-                AppPage::Decisions => self.decisions_page(cx),
             }
         };
 
@@ -5813,6 +6228,16 @@ mod tests {
         }
     }
 
+    fn project_adr(path: &str, title: &str, number: &str) -> project_index::ProjectFile {
+        project_index::ProjectFile {
+            path: path.to_string(),
+            kind: ProjectFileKind::Adr,
+            title: title.to_string(),
+            adr_number: Some(number.to_string()),
+            fingerprint: Fingerprint::default(),
+        }
+    }
+
     fn doc_section(key: &str, title: &str, scope: &str) -> DocSection {
         DocSection {
             key: key.to_string(),
@@ -5822,6 +6247,22 @@ mod tests {
             filename: format!("{key}.md"),
             order: 0,
             content: String::new(),
+            status: None,
+            date: None,
+        }
+    }
+
+    fn decision(key: &str, scope: &str, title: &str) -> Decision {
+        Decision {
+            key: key.to_string(),
+            scope_key: format!("scope:{scope}"),
+            scope_label: scope.to_string(),
+            number: key.to_string(),
+            title: title.to_string(),
+            date: String::new(),
+            status: String::new(),
+            content: String::new(),
+            links: Vec::new(),
         }
     }
 
@@ -5838,22 +6279,22 @@ mod tests {
         ];
         let docs: Vec<&project_index::ProjectFile> = files.iter().collect();
 
-        assert!(folder_has_direct_document(&docs, ""));
-        assert!(!folder_has_direct_document(&docs, "docs/api"));
-        assert!(folder_has_direct_document(&docs, "docs"));
-        assert!(folder_has_direct_document(&docs, "docs/api/nested"));
+        assert!(folder_has_direct_markdown(&docs, ""));
+        assert!(!folder_has_direct_markdown(&docs, "docs/api"));
+        assert!(folder_has_direct_markdown(&docs, "docs"));
+        assert!(folder_has_direct_markdown(&docs, "docs/api/nested"));
 
-        assert_eq!(paths(folder_documents(&docs, "", false)), ["README.md"]);
+        assert_eq!(paths(folder_markdown(&docs, "", false)), ["README.md"]);
         assert_eq!(
-            paths(folder_documents(&docs, "", true)),
+            paths(folder_markdown(&docs, "", true)),
             ["README.md", "docs/api/nested/inner.md", "docs/guide.md"]
         );
         assert_eq!(
-            paths(folder_documents(&docs, "docs", false)),
+            paths(folder_markdown(&docs, "docs", false)),
             ["docs/guide.md"]
         );
         assert_eq!(
-            paths(folder_documents(&docs, "docs", true)),
+            paths(folder_markdown(&docs, "docs", true)),
             ["docs/api/nested/inner.md", "docs/guide.md"]
         );
         assert!(!document_in_folder(
@@ -5866,39 +6307,62 @@ mod tests {
     }
 
     #[test]
-    fn default_selection_prefers_workspace_then_root_then_document_parent() {
+    fn default_selection_prefers_sections_then_project_docs_then_adrs() {
         let section = doc_section("workspace:section:0", "Overview", "Workspace");
         let nested = project_file("docs/architecture/overview.md");
         let root = project_file("README.md");
+        let adr = project_adr("docs/adr/0001-first.md", "First", "0001");
+        let workspace_adr = decision("1", "Workspace", "Workspace ADR");
         let nested_docs = vec![&nested];
         let root_docs = vec![&root, &nested];
+        let project_adrs = vec![&adr];
 
         assert_eq!(
             default_document_selection(
                 Some("workspace.json"),
                 std::slice::from_ref(&section),
-                &root_docs
+                &[&workspace_adr],
+                &root_docs,
             ),
             Some((
-                SelectedDocument::Workspace("workspace:section:0".into()),
+                SelectedDocument::WorkspaceSection("workspace:section:0".into()),
                 DocumentLocation::WorkspaceFile("workspace.json".into())
             ))
         );
         assert_eq!(
-            default_document_selection(None, &[], &root_docs),
+            default_document_selection(Some("workspace.json"), &[], &[&workspace_adr], &root_docs,),
             Some((
-                SelectedDocument::Project("README.md".into()),
+                SelectedDocument::ProjectDocument("README.md".into()),
                 DocumentLocation::ProjectFolder(String::new())
             ))
         );
         assert_eq!(
-            default_document_selection(None, &[], &nested_docs),
+            default_document_selection(
+                Some("workspace.json"),
+                &[],
+                &[&workspace_adr],
+                &project_adrs,
+            ),
             Some((
-                SelectedDocument::Project("docs/architecture/overview.md".into()),
+                SelectedDocument::WorkspaceAdr("1".into()),
+                DocumentLocation::WorkspaceAdrs("workspace.json".into())
+            ))
+        );
+        assert_eq!(
+            default_document_selection(Some("workspace.json"), &[], &[], &project_adrs),
+            Some((
+                SelectedDocument::ProjectAdr("docs/adr/0001-first.md".into()),
+                DocumentLocation::ProjectFolder("docs/adr".into())
+            ))
+        );
+        assert_eq!(
+            default_document_selection(None, &[], &[], &nested_docs),
+            Some((
+                SelectedDocument::ProjectDocument("docs/architecture/overview.md".into()),
                 DocumentLocation::ProjectFolder("docs/architecture".into())
             ))
         );
-        assert_eq!(default_document_selection(None, &[], &[]), None);
+        assert_eq!(default_document_selection(None, &[], &[], &[]), None);
     }
 
     #[test]
@@ -5931,9 +6395,14 @@ mod tests {
             PathBuf::from("/tmp/project/sub/model.dsl"),
         ];
         assert_eq!(
-            workspace_file_tree_nodes(project, &workspace_files),
+            workspace_file_tree_nodes(
+                project,
+                &workspace_files,
+                Some(Path::new("/tmp/project/workspace.json"))
+            ),
             vec![
-                TreeNode::new("workspace:workspace.json", "workspace.json"),
+                TreeNode::new("workspace:workspace.json", "workspace.json")
+                    .child(TreeNode::new("workspace-adrs:workspace.json", "ADRs")),
                 TreeNode::new("workspace:sub/model.dsl", "sub/model.dsl"),
             ]
         );
@@ -5943,6 +6412,7 @@ mod tests {
     fn document_location_keys_round_trip() {
         for location in [
             DocumentLocation::WorkspaceFile("workspace.json".into()),
+            DocumentLocation::WorkspaceAdrs("workspace.json".into()),
             DocumentLocation::ProjectFolder(String::new()),
             DocumentLocation::ProjectFolder("docs/architecture".into()),
         ] {
@@ -5950,5 +6420,16 @@ mod tests {
             assert_eq!(document_location_from_key(&key), Some(location));
         }
         assert_eq!(document_location_from_key("unknown"), None);
+    }
+
+    #[test]
+    fn startup_page_parses_adrs_aliases() {
+        assert_eq!(StartupPage::from_slug("adrs"), Some(StartupPage::Adrs));
+        assert_eq!(StartupPage::from_slug("decisions"), Some(StartupPage::Adrs));
+        assert_eq!(
+            StartupPage::from_slug("docs"),
+            Some(StartupPage::Documentation)
+        );
+        assert_eq!(StartupPage::from_slug("unknown"), None);
     }
 }

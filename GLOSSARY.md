@@ -68,7 +68,7 @@ The application's top-level menus: the operating system's menu bar on macOS, and
 _Avoid_: main menu
 
 **Header**:
-The horizontal row below the **Menu bar** while a **Project** is open: page tabs on the left, and the loaded **Workspace**'s name (or the **Project**'s directory name when no workspace is loaded), the overview button and the theme toggle on the right.
+The horizontal row below the **Menu bar** while a **Project** is open: the Dashboard, C4 and Documentation page tabs on the left, with Documentation shown when the **Project** has documentation sections, **Project document**s, workspace ADRs or **Project ADR**s, and the loaded **Workspace**'s name (or the **Project**'s directory name when no workspace is loaded), the overview button and the theme toggle on the right.
 _Avoid_: toolbar, app bar, navbar
 
 **File menu**:
@@ -90,7 +90,7 @@ _Avoid_: recent workspace (that is the model), recent file
 The **Menu bar**'s menu for layout editing: *Undo*, *Redo*, *Edit layout*, *Done editing*, *Calculate layout*, the *Align* submenu and the *Distribute* submenu.
 
 **View menu**:
-The **Menu bar**'s menu for reader pages and tools: *Dashboard*, *C4*, *Documentation*, *ADRs*, *Toggle theme* and *Command palette*.
+The **Menu bar**'s menu for reader pages and tools: *Dashboard*, *C4*, *Documentation*, *Workspace ADRs*, *Toggle theme* and *Command palette*.
 
 **Help menu**:
 The Linux **Menu bar**'s menu holding *About*. macOS puts *About* in the **Application menu** and has no Help menu.
@@ -297,27 +297,31 @@ The dashed line edit mode draws while a dragged element or vertex lines up with 
 _Avoid_: smart guide, snap line
 
 **Documentation scope**:
-The workspace, a software system, a container or a component, with the documentation sections and ADRs it carries. The documentation page lists the sections of every documentation scope in workspace order, and the ADRs page holds the ADRs of every documentation scope in one list when the loaded **Workspace** carries any. An element offers its own documentation scope, and an instance offers the one of the element it instantiates.
+The workspace, a software system, a container or a component, with the documentation sections and ADRs it carries. The Documentation selector's workspace entry lists the explicit sections of every documentation scope in workspace order, and its *ADRs* child lists the workspace ADRs of every documentation scope with a filter when more than one documentation scope exists. An element offers its own documentation scope, and an instance offers the one of the element it instantiates.
 _Avoid_: scope (that is a workspace scope), element documentation, docs scope
 
 **Documentation location**:
-What the Documentation sidebar's top pane currently covers: either a **Workspace file** of the **Project**, or a directory of the **Project**. A workspace file location lists the explicit documentation sections of that loaded **Workspace**; a project directory location lists the **Project document**s directly in that directory, and the documents in its subdirectories too when the reader includes subfolders. A project directory without a direct **Project document** stays visible as a structural parent but is not selectable.
+What the Documentation sidebar's top pane currently covers: either a **Workspace file** of the **Project**, that workspace entry's *ADRs* child, or a directory of the **Project**. A workspace file location lists the explicit documentation sections of that loaded **Workspace**; its *ADRs* child location lists the loaded **Workspace**'s ADRs, filtered by documentation scope when more than one scope exists. A project directory location lists the **Project document**s and **Project ADR**s directly in that directory, and those in its subdirectories too when the reader includes subfolders. A project directory is selectable when it directly contains at least one **Project document** or **Project ADR**, including `docs/adr`; directories that contain only ADRs in their descendants stay visible as structural parents and are not selectable.
 _Avoid_: documentation scope (that is the model scope), folder filter, docs tree, workspace collection
 
 **Recently visited**:
-The Documentation sidebar's bottom pane, listing the documents the reader opened in the current **Project**, newest first: documentation sections of its **Workspace** files and its **Project document**s together, never **Project ADR**s. Each **Project** has its own list.
+The Documentation sidebar's bottom pane, listing the documents the reader opened in the current **Project**, newest first, deduplicated and pruned when a document disappears: documentation sections, **Project document**s, workspace ADRs and **Project ADR**s together. Each row shows the title with its workspace documentation scope or project path, and reopening it loads or selects the matching **Documentation location** and document. Each **Project** has its own list.
 _Avoid_: global history (it is per **Project**), recent files (those are menu entries)
 
 **ADR**:
-An architecture decision record. The loaded **Workspace**'s ADRs take precedence on the ADRs page; when it carries none, the page shows **Project ADR**s instead.
+An architecture decision record. ADRs are either workspace ADRs carried in a loaded **Workspace**'s **Documentation scope**s or **Project ADR**s, Markdown files under the **Project** root's `docs/adr/` directory. Documentation browses both.
 _Avoid_: decision, decision record
 
+**Workspace ADR**:
+An ADR that a loaded **Workspace** carries in one of its **Documentation scope**s. Documentation lists the loaded workspace's workspace ADRs under its *ADRs* child, with a documentation scope filter when the workspace carries more than one documentation scope.
+_Avoid_: workspace decision, embedded ADR
+
 **Project document**:
-A Markdown file in a **Project** that the documentation page renders. A project document under an `adr` directory is a **Project ADR** and appears on the ADRs page when the loaded **Workspace** carries no ADRs.
+A Markdown file in a **Project** that the Documentation page renders. A project document under the **Project** root's `docs/adr/` directory is a **Project ADR** and appears with other documents in its directory location.
 _Avoid_: loose document, external doc, workspace documentation (that is documentation a **Workspace** carries)
 
 **Project ADR**:
-A **Project document** under an `adr` directory, shown on the ADRs page when the loaded **Workspace** carries no ADRs.
+A **Project document** under the **Project** root's `docs/adr/` directory, with path components matched case-insensitively and Markdown at any depth below. It appears in its directory location in Documentation with ADR row treatment and ADR header metadata.
 _Avoid_: project decision record, external ADR
 
 **Diagram card**:
@@ -329,7 +333,7 @@ A block of documentation the reader opens and closes by its summary, written as 
 _Avoid_: toggle, accordion, details block
 
 **ADR graph**:
-The drawing beside the ADRs menu that shows how ADRs link to one another: a dot per ADR, colored by its status, and a lane for each ADR that later ADRs link to.
+The drawing that shows how ADRs link to one another: a dot per ADR, colored by its status, and a lane for each ADR that later ADRs link to.
 _Avoid_: timeline, history graph
 
 **Lane**:
@@ -345,7 +349,7 @@ The message at the bottom right of the page that tells the reader what the page 
 _Avoid_: snackbar, banner, bar, notification
 
 **Runtime**:
-The code and styles every page of a Renderizr version runs, the same byte for byte whatever workspace it renders. The documentation runtime is the part only the documentation and ADRs pages need, so a render whose workspaces have neither leaves it out.
+The code and styles every page of a Renderizr version runs, the same byte for byte whatever workspace it renders. The documentation runtime is the part that renders documentation and ADRs, so a render whose workspaces have neither leaves it out.
 _Avoid_: bundle, app, engine (that is what draws a view)
 
 **Workspace payload**:

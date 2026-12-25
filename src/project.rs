@@ -486,6 +486,17 @@ pub enum VisitedDocument {
         /// The documentation scope label when last visited.
         scope: String,
     },
+    /// An ADR carried by a Workspace file.
+    WorkspaceAdr {
+        /// The Workspace file, relative to the Project when inside it.
+        workspace: String,
+        /// The ADR key in that Workspace file.
+        key: String,
+        /// The ADR title when last visited.
+        title: String,
+        /// The documentation scope label when last visited.
+        scope: String,
+    },
     /// A Markdown document in the Project.
     Project {
         /// The document path, relative to the Project when inside it.
@@ -511,6 +522,21 @@ impl VisitedDocument {
         }
     }
 
+    /// A visited Workspace ADR.
+    pub fn workspace_adr(
+        workspace: impl Into<String>,
+        key: impl Into<String>,
+        title: impl Into<String>,
+        scope: impl Into<String>,
+    ) -> Self {
+        Self::WorkspaceAdr {
+            workspace: workspace.into(),
+            key: key.into(),
+            title: title.into(),
+            scope: scope.into(),
+        }
+    }
+
     /// A visited Project document.
     pub fn project(path: impl Into<String>, title: impl Into<String>) -> Self {
         Self::Project {
@@ -528,6 +554,18 @@ impl VisitedDocument {
                     ..
                 },
                 Self::Workspace {
+                    workspace: right_workspace,
+                    key: right_key,
+                    ..
+                },
+            ) => left_workspace == right_workspace && left_key == right_key,
+            (
+                Self::WorkspaceAdr {
+                    workspace: left_workspace,
+                    key: left_key,
+                    ..
+                },
+                Self::WorkspaceAdr {
                     workspace: right_workspace,
                     key: right_key,
                     ..
@@ -776,7 +814,8 @@ fn visited_document_path(project: &Path, relative: &str) -> PathBuf {
 
 fn visited_document_exists(project: &Path, document: &VisitedDocument) -> bool {
     match document {
-        VisitedDocument::Workspace { workspace, .. } => {
+        VisitedDocument::Workspace { workspace, .. }
+        | VisitedDocument::WorkspaceAdr { workspace, .. } => {
             visited_document_path(project, workspace).is_file()
         }
         VisitedDocument::Project { path, .. } => visited_document_path(project, path).is_file(),
@@ -1166,6 +1205,43 @@ mod tests {
         let reloaded = RecentDocuments::load_from(Some(store));
         assert_eq!(reloaded.entries(&project_a).len(), 1);
         assert_eq!(reloaded.entries(&project_b).len(), 1);
+    }
+
+    #[test]
+    fn recent_workspace_adrs_dedupe_and_prune_with_workspace_file() {
+        let temp = TempDir::new("repotics-visited-adrs").unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let store = root.join("data/recently-visited.json");
+        let mut recent = RecentDocuments::load_from(Some(store.clone()));
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let project = project.canonicalize().unwrap();
+        let workspace = project.join("workspace.json");
+        write(&workspace, "{}");
+
+        recent
+            .record(
+                &project,
+                VisitedDocument::workspace_adr("workspace.json", "1", "ADR 1", "Workspace"),
+            )
+            .unwrap();
+        recent
+            .record(
+                &project,
+                VisitedDocument::workspace_adr("workspace.json", "1", "ADR 1 updated", "Workspace"),
+            )
+            .unwrap();
+        assert_eq!(recent.entries(&project).len(), 1);
+        assert_eq!(
+            recent.entries(&project)[0],
+            VisitedDocument::workspace_adr("workspace.json", "1", "ADR 1 updated", "Workspace")
+        );
+
+        let reloaded = RecentDocuments::load_from(Some(store.clone()));
+        assert_eq!(reloaded.entries(&project).len(), 1);
+        fs::remove_file(&workspace).unwrap();
+        let reloaded = RecentDocuments::load_from(Some(store));
+        assert!(reloaded.entries(&project).is_empty());
     }
 
     #[test]

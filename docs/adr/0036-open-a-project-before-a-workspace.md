@@ -15,6 +15,7 @@ Amended by [44. Replace the Dashboard workspace list with a workspace selector](
 Amended by [45. Rename the Diagrams tab to C4 and group views by type](0045-rename-diagrams-tab-to-c4-and-group-views-by-type.md): the Diagrams tab is the C4 tab.
 
 Amended by [46. Rename Decisions to ADRs and prefer workspace ADRs](0046-rename-decisions-to-adrs-and-prefer-workspace-adrs.md): the Decisions tab is the ADRs tab and shows workspace ADRs in preference to Project ADRs.
+Amended by [49. Browse workspace and Project ADRs inside Documentation](0049-browse-workspace-and-project-adrs-inside-documentation.md): the Header tabs are Dashboard, C4 and Documentation, with Documentation covering ADRs.
 
 ## Context
 

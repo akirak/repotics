@@ -4,7 +4,9 @@ Date: 2026-12-25
 
 ## Status
 
-Accepted
+Amended
+
+Amended by [49. Browse workspace and Project ADRs inside Documentation](0049-browse-workspace-and-project-adrs-inside-documentation.md): the standalone ADRs page and workspace precedence disappear, and Documentation browses workspace ADRs and Project ADRs together.
 
 Amends [36. Open a project before a workspace](0036-open-a-project-before-a-workspace.md): the Decisions tab is the ADRs tab and shows workspace ADRs in preference to Project ADRs.
 

@@ -20,15 +20,15 @@ repotics examples/renderizr
 
 As soon as a **Project** opens, Repotics populates the views that match what is on disk:
 
-- **Documentation**: every non-hidden, non-gitignored `.md` file in the project appears as a **Project document**, alongside any documentation sections embedded in a loaded **Workspace**.
-- **ADRs**: When a loaded **Workspace** carries ADRs, the ADRs page shows them. Otherwise, Markdown files under any `adr` directory (such as `docs/adr/`) appear as **Project ADR**s.
+- **Documentation**: every non-hidden, non-gitignored `.md` file in the Project appears in the Documentation selector at its directory **Documentation location** as a **Project document**, and Markdown files under the Project root's `docs/adr/` directory appear as **Project ADR**s. A loaded **Workspace** lists its explicit documentation sections under its workspace entry and its ADRs under that entry's *ADRs* child.
+- **Workspace ADRs**: When a loaded **Workspace** carries ADRs, activate *Workspace ADRs* from the **View menu** or **Command palette** to open Documentation at the workspace entry's *ADRs* child and clear its documentation scope filter. Workspace ADRs and Project ADRs are both always browsable in Documentation, and Project ADRs have no scope filter.
 - **Dashboard and C4**: Repotics recursively finds `workspace.json` and `*.dsl` **Workspace file**s. A single match loads automatically; when several exist, pick one from the **Dashboard** to open **C4** (and edit stored layouts in JSON workspaces).
 
 ## 3. Explore inside the app
 
 From there, the workbench surfaces its own navigation and commands:
 
-- **Quick open** (`Ctrl+P` on Linux, `Cmd+P` on macOS): jump to project files, **View**s, documentation sections and ADRs.
+- **Quick open** (`Ctrl+P` on Linux, `Cmd+P` on macOS): jump to project files, **View**s, documentation sections and ADRs; workspace ADRs open in Documentation at the workspace entry's *ADRs* child and Project ADRs at their project directory location.
 - **Command palette** (`Ctrl+Shift+P` on Linux, `Cmd+Shift+P` on macOS): search and run any available **Application command**.
 - **Menu bar**: **File**, **Edit**, **View** (plus **Help** on Linux or **Repotics** on macOS) list every operation and its availability.
 - **User settings**: create `$XDG_CONFIG_HOME/repotics/config.toml` (falling back to `~/.config/repotics/config.toml`) to configure defaults shared across all projects:
@@ -37,4 +37,4 @@ From there, the workbench surfaces its own navigation and commands:
   theme = "dark" # "light" (default) or "dark"
   ```
 
-Run `repotics --help` to see startup flags such as `--page`, `--view`, `--edit`, `--theme`, and `-w`.
+Run `repotics --help` to see startup flags such as `--page` (`adrs` and `decisions` open ADRs in Documentation), `--view`, `--edit`, `--theme`, and `-w`.

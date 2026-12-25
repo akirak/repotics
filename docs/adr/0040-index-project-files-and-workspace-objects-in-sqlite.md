@@ -9,6 +9,7 @@ Amended
 Amended by [45. Rename the Diagrams tab to C4 and group views by type](0045-rename-diagrams-tab-to-c4-and-group-views-by-type.md): a View opens on the C4 page.
 
 Amended by [46. Rename Decisions to ADRs and prefer workspace ADRs](0046-rename-decisions-to-adrs-and-prefer-workspace-adrs.md): Quick open labels workspace decision records ADRs and keeps Project ADR files selectable.
+Amended by [49. Browse workspace and Project ADRs inside Documentation](0049-browse-workspace-and-project-adrs-inside-documentation.md): Quick open opens workspace ADRs at the workspace's ADRs child location and Project ADRs at their project directory location, all in Documentation.
 
 ## Context
 

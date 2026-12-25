@@ -385,7 +385,6 @@ impl Plugin for RelationshipLabelPlugin {
         "repotics_relationship_labels"
     }
 
-
     fn priority(&self) -> i32 {
         130
     }

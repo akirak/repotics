@@ -11,7 +11,7 @@ use gpui::AppContext as _;
 use gpui_platform::application;
 
 use repotics::{
-    app::{AppPage, RepoticsApp, StartupOptions, bind_keys, window_options},
+    app::{RepoticsApp, StartupOptions, StartupPage, bind_keys, window_options},
     config::{self, ThemeMode, UserSettings},
 };
 
@@ -89,7 +89,7 @@ fn main() -> Result<()> {
 struct ParsedArgs {
     project: Option<PathBuf>,
     workspace: Option<PathBuf>,
-    page: Option<AppPage>,
+    page: Option<StartupPage>,
     view: Option<String>,
     edit: bool,
     theme: Option<ThemeMode>,
@@ -115,7 +115,7 @@ fn parse_args() -> Result<ParsedArgs> {
                 let value = args.next().with_context(|| {
                     format!("{arg} needs a page: dashboard, diagrams, docs or adrs")
                 })?;
-                parsed.page = Some(AppPage::from_slug(&value).ok_or_else(|| {
+                parsed.page = Some(StartupPage::from_slug(&value).ok_or_else(|| {
                     anyhow!("Unknown page {value}; use dashboard, diagrams, docs or adrs")
                 })?);
             }

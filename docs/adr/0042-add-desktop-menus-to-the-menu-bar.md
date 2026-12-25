@@ -9,6 +9,7 @@ Amended
 Amended by [45. Rename the Diagrams tab to C4 and group views by type](0045-rename-diagrams-tab-to-c4-and-group-views-by-type.md): the View menu holds *C4* in place of *Diagrams*.
 
 Amended by [46. Rename Decisions to ADRs and prefer workspace ADRs](0046-rename-decisions-to-adrs-and-prefer-workspace-adrs.md): the View menu holds *ADRs* in place of *Decisions*.
+Amended by [49. Browse workspace and Project ADRs inside Documentation](0049-browse-workspace-and-project-adrs-inside-documentation.md): the View menu drops *ADRs* and adds *Workspace ADRs* after *Documentation*.
 
 Amends [36. Open a project before a workspace](0036-open-a-project-before-a-workspace.md): Quit and the window close button refuse while edit mode has unsaved layout changes.
 

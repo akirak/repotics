@@ -213,7 +213,6 @@ pub fn load_workspace_styles(
 fn read_theme_from_disk(filename: &str, workspace_path: &Path) -> Option<String> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Ok(dir) = std::env::var("REPOTICS_THEMES_DIR") {
-
         roots.push(PathBuf::from(dir));
     }
     if let Some(dir) = workspace_path.parent() {

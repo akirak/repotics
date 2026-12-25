@@ -4,7 +4,7 @@ Repotics brings engineering principles to indie projects as a native desktop wor
 
 Open any **Project** directory in Repotics to:
 
-- Browse **Project document**s (Markdown files across your repository) and **Project ADR**s (`adr/` directories).
+- Browse **Documentation**: **Project document**s (Markdown files across your repository), **Project ADR**s (Markdown files under `docs/adr/`) and documentation sections and ADRs embedded in a loaded **Workspace**.
 - Discover [Structurizr](https://structurizr.com/) **Workspace file**s (`workspace.json` and `*.dsl`) and draw their **View**s on a native canvas.
 - Edit stored layouts directly in JSON workspaces.
 

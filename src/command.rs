@@ -33,7 +33,6 @@ pub(crate) enum ApplicationCommand {
     AlignVerticalCenters,
     CalculateLayout,
     Dashboard,
-    Decisions,
     Diagrams,
     DiscardChanges,
     DistributeHorizontally,
@@ -47,12 +46,12 @@ pub(crate) enum ApplicationCommand {
     SaveLayout,
     ToggleTheme,
     Undo,
+    WorkspaceAdrs,
 }
 
 impl ApplicationCommand {
     /// Every application command in title order.
     pub(crate) const ALL: [Self; 22] = [
-        Self::Decisions,
         Self::AlignBottom,
         Self::AlignHorizontalCenters,
         Self::AlignLeft,
@@ -74,6 +73,7 @@ impl ApplicationCommand {
         Self::SaveLayout,
         Self::ToggleTheme,
         Self::Undo,
+        Self::WorkspaceAdrs,
     ];
 
     pub(crate) fn title(self) -> &'static str {
@@ -86,7 +86,6 @@ impl ApplicationCommand {
             Self::AlignVerticalCenters => "Align vertical centers",
             Self::CalculateLayout => "Calculate layout",
             Self::Dashboard => "Dashboard",
-            Self::Decisions => "ADRs",
             Self::Diagrams => "C4",
             Self::DiscardChanges => "Discard changes",
             Self::DistributeHorizontally => "Distribute horizontally",
@@ -100,6 +99,7 @@ impl ApplicationCommand {
             Self::SaveLayout => "Save layout",
             Self::ToggleTheme => "Toggle theme",
             Self::Undo => "Undo",
+            Self::WorkspaceAdrs => "Workspace ADRs",
         }
     }
 

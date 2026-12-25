@@ -4,7 +4,9 @@ Date: 2026-12-26
 
 ## Status
 
-Accepted
+Amended
+
+Amended by [49. Browse workspace and Project ADRs inside Documentation](0049-browse-workspace-and-project-adrs-inside-documentation.md): the Documentation header count follows the workspace ADRs scope filter, and the standalone ADRs page and its sidebar disappear.
 
 Amends [47. Select documentation locations with TreeSelect and remember per-project recent documents](0047-select-documentation-locations-with-tree-select-and-recent-documents.md): the Documentation sidebar's location list and Recently visited list sit in stacked panes with a persisted resizable split, and Recently visited stays visible when empty.
 

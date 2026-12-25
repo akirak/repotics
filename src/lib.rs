@@ -1,6 +1,5 @@
 //! Repotics: bring engineering principles to indie projects.
 
-
 pub mod app;
 mod command;
 pub mod config;
