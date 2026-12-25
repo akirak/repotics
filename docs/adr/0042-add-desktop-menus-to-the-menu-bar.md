@@ -4,7 +4,9 @@ Date: 2026-12-25
 
 ## Status
 
-Accepted
+Amended
+
+Amended by [45. Rename the Diagrams tab to C4 and group views by type](0045-rename-diagrams-tab-to-c4-and-group-views-by-type.md): the View menu holds *C4* in place of *Diagrams*.
 
 Amends [36. Open a project before a workspace](0036-open-a-project-before-a-workspace.md): Quit and the window close button refuse while edit mode has unsaved layout changes.
 

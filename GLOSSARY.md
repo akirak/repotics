@@ -90,7 +90,7 @@ _Avoid_: recent workspace (that is the model), recent file
 The **Menu bar**'s menu for layout editing: *Undo*, *Redo*, *Edit layout*, *Done editing*, *Calculate layout*, the *Align* submenu and the *Distribute* submenu.
 
 **View menu**:
-The **Menu bar**'s menu for reader pages and tools: *Dashboard*, *Diagrams*, *Documentation*, *Decisions*, *Toggle theme* and *Command palette*.
+The **Menu bar**'s menu for reader pages and tools: *Dashboard*, *C4*, *Documentation*, *Decisions*, *Toggle theme* and *Command palette*.
 
 **Help menu**:
 The Linux **Menu bar**'s menu holding *About*. macOS puts *About* in the **Application menu** and has no Help menu.
@@ -116,7 +116,7 @@ One diagram definition in the workspace: a selection of elements and relationshi
 _Avoid_: diagram (that is the drawn result), page
 
 **Mermaid diagram**:
-A flowchart, entity relationship diagram or sequence diagram that Repotics draws from the Mermaid source an image view carries, styled by the source's own config and, where the source is silent, by the workspace. An image view of any other Mermaid type stays a picture. A Mermaid block in documentation becomes an image view the build adds, so it draws on the diagrams page like any other.
+A flowchart, entity relationship diagram or sequence diagram that Repotics draws from the Mermaid source an image view carries, styled by the source's own config and, where the source is silent, by the workspace. An image view of any other Mermaid type stays a picture. A Mermaid block in documentation becomes an image view the build adds, so it draws on the C4 page like any other.
 _Avoid_: Mermaid chart, Mermaid view, Mermaid image
 
 **Entity**:
@@ -132,7 +132,7 @@ The part of the page that draws a view: shapes, boundaries, edges, layout and an
 _Avoid_: renderer, canvas library
 
 **Diagram contract**:
-The interface the toolbar, view drawer and diagrams page use to drive the engine, independent of which engine is behind it.
+The interface the toolbar, view drawer and C4 page use to drive the engine, independent of which engine is behind it.
 _Avoid_: diagram API, adapter
 
 **Island**:
@@ -309,7 +309,7 @@ A **Project document** under an `adr` directory, shown in a separate project gro
 _Avoid_: project decision record, external ADR
 
 **Diagram card**:
-The card a documentation section or decision shows in place of a Mermaid block or an embedded view: the diagram's type, its title and a link that opens it on the diagrams page. The documentation page draws no diagram.
+The card a documentation section or decision shows in place of a Mermaid block or an embedded view: the diagram's type, its title and a link that opens it on the C4 page. The documentation page draws no diagram.
 _Avoid_: preview, thumbnail, embed
 
 **Collapsed section**:

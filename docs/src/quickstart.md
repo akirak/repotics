@@ -22,7 +22,7 @@ As soon as a **Project** opens, Repotics populates the views that match what is 
 
 - **Documentation**: every non-hidden, non-gitignored `.md` file in the project appears as a **Project document**, alongside any documentation sections embedded in a loaded **Workspace**.
 - **Decisions**: Markdown files under any `adr` directory (such as `docs/adr/`) appear as **Project ADR**s, alongside any decisions in a loaded **Workspace**.
-- **Dashboard and Diagrams**: Repotics recursively finds `workspace.json` and `*.dsl` **Workspace file**s. A single match loads automatically; when several exist, pick one from the **Dashboard** to open **Diagrams** (and edit stored layouts in JSON workspaces).
+- **Dashboard and C4**: Repotics recursively finds `workspace.json` and `*.dsl` **Workspace file**s. A single match loads automatically; when several exist, pick one from the **Dashboard** to open **C4** (and edit stored layouts in JSON workspaces).
 
 ## 3. Explore inside the app
 

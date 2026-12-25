@@ -24,7 +24,7 @@ USAGE:
 OPTIONS:
     -w, --structurizr-workspace <file>        Open this workspace JSON or DSL file
     -p, --page <dashboard|diagrams|docs|adrs>  Open on this page
-        --view <key>                          Open this view on the diagrams page
+        --view <key>                          Open this view on the C4 page
         --edit                                Open the editable view in layout edit mode
         --theme <light|dark>                  Start in light or dark mode
     -h, --help                                Print this help

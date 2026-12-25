@@ -4,7 +4,9 @@ Date: 2026-12-25
 
 ## Status
 
-Accepted
+Amended
+
+Amended by [45. Rename the Diagrams tab to C4 and group views by type](0045-rename-diagrams-tab-to-c4-and-group-views-by-type.md): a View opens on the C4 page.
 
 ## Context
 

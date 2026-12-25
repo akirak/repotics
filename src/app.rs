@@ -15,7 +15,7 @@ use ely_gpui_component::{
     documents::{Diagram, MarkdownRenderer},
     feedback::{EmptyState, ErrorView, Toast, ToastViewport, Toaster},
     forms::{Choice, Down, Enter, Input, InputEvent, Select, TextInput, Up},
-    layout::ScrollArea,
+    layout::{Accordion, AccordionItem, ScrollArea},
     lists::ListItem,
     navigation::{Sections, TableOfContents},
     overlays::Dialog,
@@ -46,7 +46,7 @@ use crate::{
     diagram::{self, AlignKind, DistributeKind},
     document,
     menu::{self, MenuEntry, MenuPlatform},
-    model::{Decision, DocSection, ElementKind, LoadedWorkspace, ResolvedView},
+    model::{Decision, DocSection, ElementKind, LoadedWorkspace, ResolvedView, ViewType},
     project::{self, RecentProjects, RecentWorkspaces, WorkspaceKind},
     project_index::{
         self, Fingerprint, ProjectFileKind, ProjectIndex, ProjectSnapshot, QuickOpenItem,
@@ -2770,22 +2770,41 @@ impl RepoticsApp {
         let theme = cx.theme();
         let colors = theme.colors.clone();
 
-        let rows: Vec<AnyElement> = workspace
-            .views
-            .iter()
-            .enumerate()
-            .map(|(index, view)| {
-                let selected = self.current_view.as_deref() == Some(view.key.as_str());
-                let key = view.key.clone();
-                ListItem::new(("view-row", index), view.title.clone())
-                    .description(format!("{} · {}", view.view_type.label(), view.key))
-                    .selected(selected)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_view(key.clone(), window, cx);
-                    }))
-                    .into_any_element()
-            })
-            .collect();
+        let mut groups: Vec<(ViewType, Vec<(usize, &crate::model::ViewEntry)>)> = Vec::new();
+        for (index, view) in workspace.views.iter().enumerate() {
+            if let Some((_, views)) = groups
+                .iter_mut()
+                .find(|(view_type, _)| *view_type == view.view_type)
+            {
+                views.push((index, view));
+            } else {
+                groups.push((view.view_type, vec![(index, view)]));
+            }
+        }
+        let mut accordion = Accordion::new(workspace.path.to_string_lossy().into_owned())
+            .multiple()
+            .first_open();
+        for (view_type, views) in groups {
+            let count = views.len();
+            let rows: Vec<AnyElement> = views
+                .into_iter()
+                .map(|(index, view)| {
+                    let selected = self.current_view.as_deref() == Some(view.key.as_str());
+                    let key = view.key.clone();
+                    ListItem::new(("view-row", index), view.title.clone())
+                        .description(view.key.clone())
+                        .selected(selected)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_view(key.clone(), window, cx);
+                        }))
+                        .into_any_element()
+                })
+                .collect();
+            accordion = accordion.item(
+                AccordionItem::new(format!("{} ({count})", view_type.label()))
+                    .child(div().flex().flex_col().gap_0p5().children(rows)),
+            );
+        }
 
         let sidebar = div()
             .w(px(288.0))
@@ -2824,7 +2843,7 @@ impl RepoticsApp {
                     .vertical()
                     .flex_1()
                     .min_h_0()
-                    .child(div().flex().flex_col().gap_0p5().p_2().children(rows)),
+                    .child(div().w_full().p_2().child(accordion)),
             );
 
         let main = div()
