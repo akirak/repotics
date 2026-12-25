@@ -35,6 +35,22 @@ _Avoid_: command completion interface, completion menu, command menu
 The in-window dialog that *About* opens: Repotics's name, version, description, license and copyright, with one *Close* action.
 _Avoid_: about box, about window, about panel
 
+**Workspace overview**:
+The curated summary of a loaded **Workspace**: its name, description, **Workspace file** path and kind, last modified date, and counts of people, software systems, elements, relationships, **View**s, documentation sections and decisions. The Dashboard and the **Overview dialog** show it.
+_Avoid_: metadata, meta information, workspace card
+
+**Workspace selector**:
+The combobox in the Dashboard that chooses the loaded **Workspace file** from the **Project**'s discovered workspace files. It replaces the list of workspace files.
+_Avoid_: workspace picker, workspace dropdown, workspace file list
+
+**Overview dialog**:
+The in-window dialog the **Header**'s overview button opens: the **Workspace overview** when a **Workspace** is loaded, otherwise the **Project overview**, with one *Close* action.
+_Avoid_: info modal, info popup, info dialog
+
+**Project overview**:
+The **Overview dialog**'s summary of a **Project** with no loaded **Workspace**: its directory path, **Project document** and **Project ADR** counts, and **Workspace file**s.
+_Avoid_: project info, project summary
+
 **Quick open**:
 The surface that lists a **Project**'s files and the **View**s, documentation sections and decisions of its loaded **Workspace file**s filtered by a typed query, and opens the selected result. It is not the **Command palette**.
 _Avoid_: completion interface, command palette (that lists **Application command**s), file picker (that is the operating system's dialog)
@@ -50,6 +66,10 @@ _Avoid_: main menu, app menu
 **Menu bar**:
 The application's top-level menus: the operating system's menu bar on macOS, and a bar at the top of the window on Linux. Both hold the **File menu**, **Edit menu** and **View menu**; Linux adds the **Help menu**, and macOS starts with the **Application menu**.
 _Avoid_: main menu
+
+**Header**:
+The horizontal row below the **Menu bar** while a **Project** is open: page tabs on the left, and the loaded **Workspace**'s name (or the **Project**'s directory name when no workspace is loaded), the overview button and the theme toggle on the right.
+_Avoid_: toolbar, app bar, navbar
 
 **File menu**:
 The **Menu bar**'s menu for project commands: *Open directory*, **Quick open**, the **Recent menu**, *Save layout*, *Discard changes* and, on Linux, *Quit*. On macOS *Quit* sits in the **Application menu**.

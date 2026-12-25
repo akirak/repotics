@@ -10,6 +10,8 @@ Amended by [41. Render project Markdown and project ADRs](0041-render-project-ma
 
 Amended by [42. Add desktop menus to the menu bar](0042-add-desktop-menus-to-the-menu-bar.md): Quit and the window close button refuse while edit mode has unsaved layout changes.
 
+Amended by [44. Replace the Dashboard workspace list with a workspace selector](0044-replace-dashboard-workspace-list-with-workspace-selector.md): the Dashboard shows a **Workspace overview** and a **Workspace selector** instead of the workspace file list.
+
 ## Context
 
 Renderizr opened one `workspace.json` named on the command line or found at a default path, so it could not open a directory with no workspace or choose among several workspace files. Authors organize code in a project directory holding zero or more workspace files, and Structurizr authors commonly write `workspace.dsl` rather than `workspace.json`. The Dashboard gives the application a project-level starting page for workspace selection and, later, suggested manual actions.

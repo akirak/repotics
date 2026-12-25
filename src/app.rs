@@ -10,7 +10,7 @@ use std::{
 };
 
 use ely_gpui_component::{
-    buttons::{Button, ButtonVariant, IconButton, SegmentedControl},
+    buttons::{Button, ButtonVariant, IconButton},
     data_display::{Badge, Tone},
     documents::{Diagram, MarkdownRenderer},
     feedback::{EmptyState, ErrorView, Toast, ToastViewport, Toaster},
@@ -19,22 +19,24 @@ use ely_gpui_component::{
     lists::ListItem,
     navigation::{Sections, TableOfContents},
     overlays::Dialog,
-    primitives::{Backdrop, Divider, FocusScope, Icon, IconName, Image as ElyImage, Severity},
+    primitives::{
+        Backdrop, Divider, FocusRing, FocusScope, Icon, IconName, Image as ElyImage, Severity,
+    },
     theme::{
         ActiveTheme, ControlSize, Elevation, IconSize, Mode, Radius, TextSize, Theme as ElyTheme,
     },
     typography::KbdCombo,
 };
 use ferrum_flow::FlowCanvas;
+#[cfg(not(target_os = "macos"))]
+use gpui::WeakEntity;
 use gpui::{
     Action, AnyElement, App, AppContext as _, Bounds, Context, Entity, FocusHandle, FontWeight,
     IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem, Modifiers, MouseButton, MouseDownEvent,
-    ObjectFit, ParentElement, PathPromptOptions, PlatformInput, Render, SharedString, Size, Styled,
-    Subscription, SystemMenuType, TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
-    anchored, div, point, prelude::*, px, size,
+    ObjectFit, ParentElement, PathPromptOptions, PlatformInput, Render, Role, SharedString, Size,
+    Styled, Subscription, SystemMenuType, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    actions, anchored, div, point, prelude::*, px, size,
 };
-#[cfg(not(target_os = "macos"))]
-use gpui::{Role, WeakEntity};
 
 use crate::{
     command::{
@@ -44,7 +46,7 @@ use crate::{
     diagram::{self, AlignKind, DistributeKind},
     document,
     menu::{self, MenuEntry, MenuPlatform},
-    model::{Decision, DocSection, LoadedWorkspace, ResolvedView},
+    model::{Decision, DocSection, ElementKind, LoadedWorkspace, ResolvedView},
     project::{self, RecentProjects, RecentWorkspaces, WorkspaceKind},
     project_index::{
         self, Fingerprint, ProjectFileKind, ProjectIndex, ProjectSnapshot, QuickOpenItem,
@@ -200,6 +202,8 @@ pub struct RepoticsApp {
     index_warning_shown: bool,
     about_open: bool,
     about_generation: u64,
+    overview_open: bool,
+    overview_generation: u64,
     menus_dirty: bool,
     toaster: Entity<Toaster>,
 }
@@ -311,6 +315,8 @@ impl RepoticsApp {
             index_warning_shown: false,
             about_open: false,
             about_generation: 0,
+            overview_open: false,
+            overview_generation: 0,
             menus_dirty: false,
             toaster,
         };
@@ -787,7 +793,7 @@ impl RepoticsApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.about_open {
+        if self.about_open || self.overview_open {
             return;
         }
         self.close_overlays(window, cx);
@@ -804,7 +810,7 @@ impl RepoticsApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.about_open {
+        if self.about_open || self.overview_open {
             return;
         }
         self.close_overlays(window, cx);
@@ -863,7 +869,7 @@ impl RepoticsApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.about_open {
+        if self.about_open || self.overview_open {
             return;
         }
         match command {
@@ -1149,7 +1155,8 @@ impl RepoticsApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.about_open || !self.is_application_command_available(command) {
+        if self.about_open || self.overview_open || !self.is_application_command_available(command)
+        {
             return;
         }
         self.close_overlays(window, cx);
@@ -1196,7 +1203,7 @@ impl RepoticsApp {
     }
 
     fn open_about_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.about_open {
+        if self.about_open || self.overview_open {
             return;
         }
         self.close_overlays(window, cx);
@@ -1205,8 +1212,18 @@ impl RepoticsApp {
         cx.notify();
     }
 
+    fn open_overview_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.about_open || self.overview_open {
+            return;
+        }
+        self.close_overlays(window, cx);
+        self.overview_generation = self.overview_generation.wrapping_add(1);
+        self.overview_open = true;
+        cx.notify();
+    }
+
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.about_open {
+        if self.about_open || self.overview_open {
             return;
         }
         if self.quick_open_open {
@@ -1249,7 +1266,7 @@ impl RepoticsApp {
     }
 
     fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.about_open {
+        if self.about_open || self.overview_open {
             return;
         }
         if self.palette_open {
@@ -1444,7 +1461,7 @@ impl RepoticsApp {
     }
 
     fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.about_open || self.project_dir.is_none() {
+        if self.about_open || self.overview_open || self.project_dir.is_none() {
             return;
         }
         if self.palette_open {
@@ -1802,6 +1819,151 @@ impl RepoticsApp {
         .child("© 2024–2026 Monks Tech Services; © 2026 Akira Komamura")
         .action(|close| {
             Button::new("about-close", "Close")
+                .variant(ButtonVariant::Primary)
+                .on_click(move |_, window, cx| close(window, cx))
+        })
+        .into_any_element()
+    }
+
+    fn overview_dialog_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let view = cx.weak_entity();
+        let project = self
+            .project_dir
+            .as_deref()
+            .unwrap_or_else(|| Path::new("."));
+        let (title, content) = match &self.workspace {
+            Some(workspace) => {
+                let colors = cx.theme().colors.clone();
+                let sm = cx.theme().text_size(TextSize::Sm);
+                let xs = cx.theme().text_size(TextSize::Xs);
+                let name = workspace_display_name(workspace, self.project_dir.as_deref());
+                let description = workspace.workspace.description.trim().to_string();
+                let meta = self.workspace_meta_line(workspace, project, cx);
+                let counts = self.workspace_count_grid(workspace, cx);
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors.fg)
+                                    .child(name),
+                            )
+                            .when(!description.is_empty(), |column| {
+                                column.child(
+                                    div()
+                                        .text_size(sm)
+                                        .text_color(colors.fg_muted)
+                                        .child(description),
+                                )
+                            }),
+                    )
+                    .child(meta)
+                    .child(counts)
+                    .child(
+                        div()
+                            .text_size(xs)
+                            .text_color(colors.fg_subtle)
+                            .child(format!("Repotics {}", env!("CARGO_PKG_VERSION"))),
+                    )
+                    .into_any_element();
+                ("Workspace overview", body)
+            }
+            None => {
+                let colors = cx.theme().colors.clone();
+                let sm = cx.theme().text_size(TextSize::Sm);
+                let xs = cx.theme().text_size(TextSize::Xs);
+                let path = project.display().to_string();
+                let facts = self.count_grid(
+                    &[
+                        (
+                            "Project documents",
+                            self.project_snapshot.project_documents().len(),
+                        ),
+                        ("Project ADRs", self.project_snapshot.project_adrs().len()),
+                    ],
+                    cx,
+                );
+                let files: Vec<String> = self
+                    .workspace_files
+                    .iter()
+                    .map(|file| workspace_file_label(project, file))
+                    .collect();
+                let files_section = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_size(xs)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors.fg_subtle)
+                            .child("Workspace files"),
+                    )
+                    .when(files.is_empty(), |section| {
+                        section.child(
+                            div()
+                                .text_size(sm)
+                                .text_color(colors.fg_muted)
+                                .child("No workspace files."),
+                        )
+                    })
+                    .children(files.into_iter().map(|file| {
+                        div()
+                            .text_size(sm)
+                            .text_color(colors.fg_muted)
+                            .child(file)
+                            .into_any_element()
+                    }));
+                let body = div()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors.fg)
+                                    .child(project_directory_name(project)),
+                            )
+                            .child(div().text_size(sm).text_color(colors.fg_muted).child(path)),
+                    )
+                    .child(facts)
+                    .child(files_section)
+                    .child(
+                        div()
+                            .text_size(xs)
+                            .text_color(colors.fg_subtle)
+                            .child(format!("Repotics {}", env!("CARGO_PKG_VERSION"))),
+                    )
+                    .into_any_element();
+                ("Project overview", body)
+            }
+        };
+        Dialog::new(
+            ("overview-dialog", self.overview_generation),
+            title,
+            move |_window, cx| {
+                view.update(cx, |this, cx| {
+                    this.overview_open = false;
+                    cx.notify();
+                })
+                .ok();
+            },
+        )
+        .child(content)
+        .action(|close| {
+            Button::new("overview-close", "Close")
                 .variant(ButtonVariant::Primary)
                 .on_click(move |_, window, cx| close(window, cx))
         })
@@ -2453,60 +2615,91 @@ impl RepoticsApp {
     fn header(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let colors = theme.colors.clone();
-        let (title, description, meta) = match &self.workspace {
-            Some(workspace) => (
-                workspace.workspace.name.clone(),
-                workspace.workspace.description.clone(),
-                format!(
-                    "Last modified: {}",
-                    date_only(&workspace.workspace.last_modified_date)
-                ),
-            ),
-            None => match &self.project_dir {
-                Some(project) => (
-                    project_directory_name(project),
-                    String::new(),
-                    String::new(),
-                ),
-                None => (
-                    "Repotics".to_string(),
-                    "A software workbench for indie projects".to_string(),
-                    String::new(),
-                ),
-            },
-        };
         let has_docs = self.has_documentation();
         let has_decisions = self.has_decisions();
-
-        let mut segments = SegmentedControl::new("page-nav", self.page.slug()).segment(
-            "dashboard",
-            ApplicationCommand::Dashboard.title(),
-            None,
-        );
+        let active_slug = self.page.slug();
+        let mut tab_entries: Vec<(&'static str, ApplicationCommand)> =
+            vec![("dashboard", ApplicationCommand::Dashboard)];
         if self.workspace.is_some() {
-            segments = segments.segment("diagrams", ApplicationCommand::Diagrams.title(), None);
+            tab_entries.push(("diagrams", ApplicationCommand::Diagrams));
         }
         if has_docs {
-            segments = segments.segment("docs", ApplicationCommand::Documentation.title(), None);
+            tab_entries.push(("docs", ApplicationCommand::Documentation));
         }
         if has_decisions {
-            segments = segments.segment("adrs", ApplicationCommand::Decisions.title(), None);
+            tab_entries.push(("adrs", ApplicationCommand::Decisions));
         }
-        let segments = segments.size(ControlSize::Sm).on_change(cx.listener(
-            |this, value: &SharedString, window, cx| {
-                let Some(page) = AppPage::from_slug(value) else {
-                    return;
-                };
-                let command = match page {
-                    AppPage::Dashboard => ApplicationCommand::Dashboard,
-                    AppPage::Diagrams => ApplicationCommand::Diagrams,
-                    AppPage::Documentation => ApplicationCommand::Documentation,
-                    AppPage::Decisions => ApplicationCommand::Decisions,
-                };
-                this.run_application_command(command, window, cx);
-            },
-        ));
+        let tab_items: Vec<AnyElement> = tab_entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, (slug, command))| {
+                let title = command.title();
+                let active = active_slug == slug;
+                div()
+                    .id(("page-tab", index))
+                    .role(Role::Tab)
+                    .aria_selected(active)
+                    .aria_label(title)
+                    .relative()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(px(36.0))
+                    .px(px(10.0))
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .text_size(theme.text_size(TextSize::Sm))
+                    .font_weight(if active {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .text_color(if active { colors.fg } else { colors.fg_muted })
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .hover(|style| style.text_color(colors.fg))
+                    .focus_ring(cx)
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.run_application_command(command, window, cx);
+                    }))
+                    .child(title)
+                    .when(active, |tab| {
+                        tab.child(
+                            div()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(2.0))
+                                .bg(colors.fg),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect();
+        let tab_strip = div()
+            .id("page-tabs")
+            .role(Role::TabList)
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .children(tab_items);
 
+        let identity = match &self.workspace {
+            Some(workspace) => workspace_display_name(workspace, self.project_dir.as_deref()),
+            None => self
+                .project_dir
+                .as_deref()
+                .map(project_directory_name)
+                .unwrap_or_else(|| "Repotics".to_string()),
+        };
+        let overview_tip = if self.workspace.is_some() {
+            "Workspace overview"
+        } else {
+            "Project overview"
+        };
         let theme_icon = if self.dark {
             IconName::Moon
         } else {
@@ -2518,51 +2711,41 @@ impl RepoticsApp {
             if self.dark { "dark" } else { "light" },
             if self.dark { "light" } else { "dark" }
         );
-
-        let left = div().flex().items_center().gap_4().min_w_0().child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_0p5()
-                .min_w_0()
-                .child(
-                    div()
-                        .text_size(theme.text_size(TextSize::Lg))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(colors.fg)
-                        .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .child(title),
-                )
-                .when(!description.trim().is_empty() || !meta.is_empty(), |left| {
-                    left.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(theme.text_size(TextSize::Sm))
-                                    .text_color(colors.fg_muted)
-                                    .whitespace_nowrap()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .child(description),
-                            )
-                            .when(!meta.is_empty(), |left| {
-                                left.child(
-                                    div()
-                                        .flex_none()
-                                        .text_size(theme.text_size(TextSize::Xs))
-                                        .text_color(colors.fg_subtle)
-                                        .child(meta),
-                                )
-                            }),
-                    )
-                }),
-        );
+        let right = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .max_w(px(240.0))
+                    .min_w_0()
+                    .text_size(theme.text_size(TextSize::Sm))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.fg)
+                    .whitespace_nowrap()
+                    .overflow_hidden()
+                    .text_ellipsis()
+                    .child(identity),
+            )
+            .child(
+                IconButton::new("overview-toggle", IconName::Info)
+                    .variant(ButtonVariant::Ghost)
+                    .size(ControlSize::Sm)
+                    .tooltip(overview_tip)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_overview_dialog(window, cx);
+                    })),
+            )
+            .child(
+                IconButton::new("theme-toggle", theme_icon)
+                    .variant(ButtonVariant::Ghost)
+                    .size(ControlSize::Sm)
+                    .tooltip(theme_tip)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.run_application_command(ApplicationCommand::ToggleTheme, window, cx);
+                    })),
+            );
 
         div()
             .flex_none()
@@ -2570,33 +2753,13 @@ impl RepoticsApp {
             .items_center()
             .justify_between()
             .gap_4()
-            .h(px(64.0))
-            .px(px(18.0))
+            .h(px(36.0))
+            .px(px(12.0))
             .border_b_1()
             .border_color(colors.border)
             .bg(colors.bg)
-            .child(left)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .flex_none()
-                    .child(segments)
-                    .child(
-                        IconButton::new("theme-toggle", theme_icon)
-                            .variant(ButtonVariant::Ghost)
-                            .size(ControlSize::Sm)
-                            .tooltip(theme_tip)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.run_application_command(
-                                    ApplicationCommand::ToggleTheme,
-                                    window,
-                                    cx,
-                                );
-                            })),
-                    ),
-            )
+            .child(tab_strip)
+            .child(right)
             .into_any_element()
     }
 
@@ -3715,41 +3878,208 @@ impl RepoticsApp {
             .into_any_element()
     }
 
+    fn workspace_selector(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let project = self.project_dir.as_deref()?;
+        if self.workspace_files.len() <= 1 {
+            return None;
+        }
+        let files: Vec<(SharedString, PathBuf)> = self
+            .workspace_files
+            .iter()
+            .map(|file| {
+                (
+                    SharedString::from(workspace_file_label(project, file)),
+                    file.clone(),
+                )
+            })
+            .collect();
+        let selected = self.selected_workspace.as_deref().and_then(|path| {
+            files
+                .iter()
+                .find(|(_, file)| file.as_path() == path)
+                .map(|(label, _)| label.clone())
+        });
+        let choices: Vec<Choice> = files
+            .iter()
+            .map(|(label, _)| Choice::new(label.clone(), label.clone()))
+            .collect();
+        let mut select = Select::new("workspace-selector", choices)
+            .placeholder("Select workspace file")
+            .label("Workspace file")
+            .size(ControlSize::Sm)
+            .on_change(cx.listener(move |this, value: &SharedString, window, cx| {
+                if let Some((_, path)) = files
+                    .iter()
+                    .find(|(label, _)| label.as_ref() == value.as_ref())
+                {
+                    this.select_workspace(path.clone(), window, cx);
+                }
+            }));
+        if let Some(selected) = selected {
+            select = select.selected(selected);
+        }
+        Some(
+            div()
+                .flex_none()
+                .w(px(260.0))
+                .max_w_full()
+                .child(select)
+                .into_any_element(),
+        )
+    }
+
+    fn workspace_meta_line(
+        &self,
+        workspace: &LoadedWorkspace,
+        project: &Path,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let path = workspace_file_label(project, &workspace.path);
+        let kind = if self.workspace_is_dsl { "DSL" } else { "JSON" };
+        let modified = date_only(&workspace.workspace.last_modified_date);
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .child(
+                div()
+                    .text_size(theme.text_size(TextSize::Sm))
+                    .text_color(colors.fg_muted)
+                    .child(path),
+            )
+            .child(Badge::new(kind).tone(Tone::Neutral))
+            .when(!modified.is_empty(), |row| {
+                row.child(
+                    div()
+                        .text_size(theme.text_size(TextSize::Sm))
+                        .text_color(colors.fg_subtle)
+                        .child("·"),
+                )
+                .child(
+                    div()
+                        .text_size(theme.text_size(TextSize::Sm))
+                        .text_color(colors.fg_subtle)
+                        .child(format!("Last modified {modified}")),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn workspace_count_grid(
+        &self,
+        workspace: &LoadedWorkspace,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let counts = workspace_counts(workspace);
+        self.count_grid(
+            &[
+                ("People", counts.people),
+                ("Software systems", counts.software_systems),
+                ("Elements", counts.elements),
+                ("Relationships", counts.relationships),
+                ("Views", counts.views),
+                ("Docs", counts.documentation_sections),
+                ("Decisions", counts.decisions),
+            ],
+            cx,
+        )
+    }
+
+    fn count_grid(&self, facts: &[(&str, usize)], cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        div()
+            .flex()
+            .flex_wrap()
+            .gap_x(px(28.0))
+            .gap_y(px(16.0))
+            .children(facts.iter().map(|(label, count)| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .min_w(px(92.0))
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Xs))
+                            .text_color(colors.fg_subtle)
+                            .child(label.to_string()),
+                    )
+                    .child(
+                        div()
+                            .text_size(theme.text_size(TextSize::Xl))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.fg)
+                            .child(count.to_string()),
+                    )
+                    .into_any_element()
+            }))
+            .into_any_element()
+    }
+
     fn dashboard_page(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(project) = &self.project_dir else {
             return div().into_any_element();
         };
         let theme = cx.theme();
         let colors = theme.colors.clone();
-        let header = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_between()
-            .px(px(18.0))
-            .py(px(12.0))
-            .border_b_1()
-            .border_color(colors.border)
-            .bg(colors.bg)
-            .child(
-                div()
-                    .text_size(theme.text_size(TextSize::Lg))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(colors.fg)
-                    .child("Workspace files"),
-            )
-            .child(
-                div()
-                    .text_size(theme.text_size(TextSize::Xs))
-                    .text_color(colors.fg_subtle)
-                    .child(self.workspace_files.len().to_string()),
-            );
-        if self.workspace_files.is_empty() {
+        let sm = theme.text_size(TextSize::Sm);
+        let lg = theme.text_size(TextSize::Lg);
+        if self.workspace_files.is_empty() && self.workspace.is_none() && self.load_error.is_none()
+        {
             return div()
                 .size_full()
                 .flex()
-                .flex_col()
-                .child(header)
+                .items_center()
+                .justify_center()
+                .p_8()
+                .child(
+                    EmptyState::new(
+                        "no-workspace-files",
+                        IconName::FolderOpen,
+                        "No workspace files in this project",
+                    )
+                    .body("This project has no workspace.json or *.dsl file yet."),
+                )
+                .into_any_element();
+        }
+        if let Some(error) = &self.load_error {
+            let selector = self.workspace_selector(cx);
+            let mut page = div().size_full().flex().flex_col();
+            if let Some(selector) = selector {
+                let selected = self
+                    .selected_workspace
+                    .as_deref()
+                    .map(|file| workspace_file_label(project, file))
+                    .unwrap_or_else(|| "Workspace failed to load".to_string());
+                page = page.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_4()
+                        .px(px(32.0))
+                        .py(px(10.0))
+                        .border_b_1()
+                        .border_color(colors.border)
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(sm)
+                                .text_color(colors.fg_muted)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(selected),
+                        )
+                        .child(selector),
+                );
+            }
+            return page
                 .child(
                     div()
                         .flex_1()
@@ -3759,46 +4089,103 @@ impl RepoticsApp {
                         .justify_center()
                         .p_8()
                         .child(
-                            EmptyState::new(
-                                "no-workspace-files",
-                                IconName::FolderOpen,
-                                "No workspace files in this project",
+                            ErrorView::new(
+                                "workspace-load-error",
+                                IconName::TriangleAlert,
+                                "Could not open workspace",
                             )
-                            .body("This project has no workspace.json or *.dsl file yet."),
+                            .detail(error.clone()),
                         ),
                 )
                 .into_any_element();
         }
-        let rows: Vec<AnyElement> = self
-            .workspace_files
-            .iter()
-            .enumerate()
-            .map(|(index, file)| {
-                let selected = self.selected_workspace.as_deref() == Some(file.as_path());
-                let relative = file.strip_prefix(project).unwrap_or(file);
-                let title = relative.to_string_lossy().into_owned();
-                let description = file.to_string_lossy().into_owned();
-                let path = file.clone();
-                ListItem::new(("workspace-file", index), title)
-                    .description(description)
-                    .selected(selected)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_workspace(path.clone(), window, cx);
-                    }))
-                    .into_any_element()
-            })
-            .collect();
+        let Some(workspace) = &self.workspace else {
+            let mut empty = EmptyState::new(
+                "no-workspace-selected",
+                IconName::FolderOpen,
+                "No workspace selected",
+            )
+            .body("Choose a workspace file to open its diagrams, documentation and decisions.");
+            if let Some(selector) = self.workspace_selector(cx) {
+                empty = empty.action(selector);
+            }
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_8()
+                .child(empty)
+                .into_any_element();
+        };
+        let title = workspace_display_name(workspace, Some(project));
+        let description = workspace.workspace.description.trim().to_string();
+        let selector = self.workspace_selector(cx);
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .px(px(32.0))
+            .pt(px(20.0))
+            .pb(px(16.0))
+            .border_b_1()
+            .border_color(colors.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(lg)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.fg)
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .child(title),
+                    )
+                    .when(!description.is_empty(), |left| {
+                        left.child(
+                            div()
+                                .text_size(sm)
+                                .text_color(colors.fg_muted)
+                                .whitespace_nowrap()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .child(description),
+                        )
+                    }),
+            )
+            .when_some(selector, |row, selector| row.child(selector));
+        let meta = self.workspace_meta_line(workspace, project, cx);
+        let counts = self.workspace_count_grid(workspace, cx);
         div()
             .size_full()
             .flex()
             .flex_col()
             .child(header)
             .child(
-                ScrollArea::new("workspace-files-scroll")
+                ScrollArea::new("dashboard-overview-scroll")
                     .vertical()
                     .flex_1()
                     .min_h_0()
-                    .child(div().flex().flex_col().gap_0p5().p_4().children(rows)),
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(860.0))
+                            .mx_auto()
+                            .px(px(32.0))
+                            .py(px(24.0))
+                            .flex()
+                            .flex_col()
+                            .gap_8()
+                            .child(meta)
+                            .child(counts),
+                    ),
             )
             .into_any_element()
     }
@@ -3897,6 +4284,62 @@ impl RepoticsApp {
             )
             .into_any_element()
     }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct WorkspaceCounts {
+    people: usize,
+    software_systems: usize,
+    elements: usize,
+    relationships: usize,
+    views: usize,
+    documentation_sections: usize,
+    decisions: usize,
+}
+
+fn workspace_counts(workspace: &LoadedWorkspace) -> WorkspaceCounts {
+    let people = workspace
+        .model
+        .elements
+        .values()
+        .filter(|element| element.kind == ElementKind::Person)
+        .count();
+    let software_systems = workspace
+        .model
+        .elements
+        .values()
+        .filter(|element| element.kind == ElementKind::SoftwareSystem)
+        .count();
+    WorkspaceCounts {
+        people,
+        software_systems,
+        elements: workspace.model.elements.len(),
+        relationships: workspace.model.relationships.len(),
+        views: workspace.views.len(),
+        documentation_sections: workspace.sections.len(),
+        decisions: workspace.decisions.len(),
+    }
+}
+
+fn workspace_file_label(project: &Path, file: &Path) -> String {
+    file.strip_prefix(project)
+        .unwrap_or(file)
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn workspace_display_name(workspace: &LoadedWorkspace, project: Option<&Path>) -> String {
+    let name = workspace.workspace.name.trim();
+    if !name.is_empty() {
+        return name.to_string();
+    }
+    workspace
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_string)
+        .or_else(|| project.map(project_directory_name))
+        .unwrap_or_else(|| "Repotics".to_string())
 }
 
 fn project_directory_name(path: &Path) -> String {
@@ -4228,6 +4671,9 @@ impl RepoticsApp {
             .when(self.quick_open_open, |frame| {
                 frame.child(self.quick_open_overlay(cx))
             })
+            .when(self.overview_open, |frame| {
+                frame.child(self.overview_dialog_overlay(cx))
+            })
             .when(self.about_open, |frame| {
                 frame.child(self.about_dialog_overlay(cx))
             })
@@ -4272,7 +4718,9 @@ impl Render for RepoticsApp {
             let body = self.wizard_page(cx);
             return self.window_frame(body, window, cx);
         }
-        let body = if let Some(error) = &self.load_error {
+        let body = if let Some(error) = &self.load_error
+            && self.page != AppPage::Dashboard
+        {
             div()
                 .size_full()
                 .flex()
