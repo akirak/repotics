@@ -297,8 +297,16 @@ The dashed line edit mode draws while a dragged element or vertex lines up with 
 _Avoid_: smart guide, snap line
 
 **Documentation scope**:
-The workspace, a software system, a container or a component, with the documentation sections and ADRs it carries. The documentation page holds the sections of every documentation scope in one tree that follows the model, and the ADRs page holds the ADRs of every documentation scope in one list when the loaded **Workspace** carries any. An element offers its own documentation scope, and an instance offers the one of the element it instantiates.
+The workspace, a software system, a container or a component, with the documentation sections and ADRs it carries. The documentation page lists the sections of every documentation scope in workspace order, and the ADRs page holds the ADRs of every documentation scope in one list when the loaded **Workspace** carries any. An element offers its own documentation scope, and an instance offers the one of the element it instantiates.
 _Avoid_: scope (that is a workspace scope), element documentation, docs scope
+
+**Documentation location**:
+What the Documentation sidebar's top pane currently covers: either a **Workspace file** of the **Project**, or a directory of the **Project**. A workspace file location lists the explicit documentation sections of that loaded **Workspace**; a project directory location lists the **Project document**s directly in that directory, and the documents in its subdirectories too when the reader includes subfolders. A project directory without a direct **Project document** stays visible as a structural parent but is not selectable.
+_Avoid_: documentation scope (that is the model scope), folder filter, docs tree, workspace collection
+
+**Recently visited**:
+The Documentation sidebar's bottom pane, listing the documents the reader opened in the current **Project**, newest first: documentation sections of its **Workspace** files and its **Project document**s together, never **Project ADR**s. Each **Project** has its own list.
+_Avoid_: global history (it is per **Project**), recent files (those are menu entries)
 
 **ADR**:
 An architecture decision record. The loaded **Workspace**'s ADRs take precedence on the ADRs page; when it carries none, the page shows **Project ADR**s instead.

@@ -1,6 +1,7 @@
 //! Project workspace discovery, explicit workspace resolution, recent projects and DSL export.
 
 use std::{
+    collections::BTreeMap,
     env,
     ffi::OsString,
     fs,
@@ -16,6 +17,8 @@ use serde::{Deserialize, Serialize};
 use crate::model::LoadedWorkspace;
 
 const RECENT_LIMIT: usize = 10;
+const VISITED_LIMIT: usize = 20;
+const RECENTLY_VISITED_SHARE_DEFAULT: f32 = 0.3;
 const SKIPPED_DIRECTORIES: &[&str] = &["target", "node_modules"];
 
 /// The storage format of a workspace file.
@@ -468,6 +471,318 @@ impl RecentWorkspaces {
     }
 }
 
+/// One documentation document the reader opened in a Project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum VisitedDocument {
+    /// A documentation section carried by a Workspace file.
+    Workspace {
+        /// The Workspace file, relative to the Project when inside it.
+        workspace: String,
+        /// The section key in that Workspace file.
+        key: String,
+        /// The section title when last visited.
+        title: String,
+        /// The documentation scope label when last visited.
+        scope: String,
+    },
+    /// A Markdown document in the Project.
+    Project {
+        /// The document path, relative to the Project when inside it.
+        path: String,
+        /// The document title when last visited.
+        title: String,
+    },
+}
+
+impl VisitedDocument {
+    /// A visited Workspace documentation section.
+    pub fn workspace(
+        workspace: impl Into<String>,
+        key: impl Into<String>,
+        title: impl Into<String>,
+        scope: impl Into<String>,
+    ) -> Self {
+        Self::Workspace {
+            workspace: workspace.into(),
+            key: key.into(),
+            title: title.into(),
+            scope: scope.into(),
+        }
+    }
+
+    /// A visited Project document.
+    pub fn project(path: impl Into<String>, title: impl Into<String>) -> Self {
+        Self::Project {
+            path: path.into(),
+            title: title.into(),
+        }
+    }
+
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Workspace {
+                    workspace: left_workspace,
+                    key: left_key,
+                    ..
+                },
+                Self::Workspace {
+                    workspace: right_workspace,
+                    key: right_key,
+                    ..
+                },
+            ) => left_workspace == right_workspace && left_key == right_key,
+            (Self::Project { path: left, .. }, Self::Project { path: right, .. }) => left == right,
+            _ => false,
+        }
+    }
+}
+
+/// The per-Project list of documents visited on the Documentation page.
+#[derive(Debug)]
+pub struct RecentDocuments {
+    store_path: Option<PathBuf>,
+    projects: BTreeMap<String, Vec<VisitedDocument>>,
+}
+
+impl RecentDocuments {
+    /// Loads visited documents from the app's data directory under `XDG_DATA_HOME`.
+    pub fn open() -> Self {
+        let store_path = data_dir().map(|dir| dir.join("repotics").join("recently-visited.json"));
+        Self::load_from(store_path)
+    }
+
+    fn load_from(store_path: Option<PathBuf>) -> Self {
+        let mut projects: BTreeMap<String, Vec<VisitedDocument>> = BTreeMap::new();
+        let mut rewrite = false;
+        if let Some(store_path) = &store_path
+            && let Ok(text) = fs::read_to_string(store_path)
+        {
+            match serde_json::from_str::<BTreeMap<String, Vec<VisitedDocument>>>(&text) {
+                Ok(stored) => {
+                    for (raw_project, stored_entries) in stored {
+                        let Some(project) = canonical_project(Path::new(&raw_project)) else {
+                            rewrite = true;
+                            continue;
+                        };
+                        let key = project_store_key(&project);
+                        if key != raw_project {
+                            rewrite = true;
+                        }
+                        let mut entries = Vec::new();
+                        for entry in stored_entries {
+                            if !visited_document_exists(&project, &entry) {
+                                rewrite = true;
+                                continue;
+                            }
+                            if entries
+                                .iter()
+                                .any(|existing: &VisitedDocument| existing.same_target(&entry))
+                            {
+                                rewrite = true;
+                                continue;
+                            }
+                            if entries.len() == VISITED_LIMIT {
+                                rewrite = true;
+                                continue;
+                            }
+                            entries.push(entry);
+                        }
+                        if entries.is_empty() {
+                            rewrite = true;
+                            continue;
+                        }
+                        projects.entry(key).or_insert(entries);
+                    }
+                }
+                Err(_) => rewrite = true,
+            }
+        }
+        let recent = Self {
+            store_path,
+            projects,
+        };
+        if rewrite && let Err(error) = recent.save() {
+            log::warn!("Could not persist recently visited documents: {error:#}");
+        }
+        recent
+    }
+
+    /// The documents visited in `project`, newest first.
+    pub fn entries(&self, project: &Path) -> &[VisitedDocument] {
+        self.projects
+            .get(&project_store_key(project))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    /// Records a document as visited, moving it to the top of the Project's history.
+    pub fn record(&mut self, project: &Path, document: VisitedDocument) -> Result<()> {
+        let project = canonical_project(project)
+            .ok_or_else(|| anyhow!("Project directory not found: {}", project.display()))?;
+        let entries = self
+            .projects
+            .entry(project_store_key(&project))
+            .or_default();
+        if entries.first().is_some_and(|first| first == &document) {
+            return Ok(());
+        }
+        if let Some(first) = entries.first_mut()
+            && first.same_target(&document)
+        {
+            *first = document;
+            return self.save();
+        }
+        entries.retain(|entry| !entry.same_target(&document));
+        entries.insert(0, document);
+        entries.truncate(VISITED_LIMIT);
+        self.save()
+    }
+
+    /// Keeps only the entries for `project` that `keep` accepts.
+    pub fn retain_for_project(
+        &mut self,
+        project: &Path,
+        keep: impl Fn(&VisitedDocument) -> bool,
+    ) -> Result<()> {
+        let Some(project) = canonical_project(project) else {
+            return Ok(());
+        };
+        let key = project_store_key(&project);
+        let Some(entries) = self.projects.get_mut(&key) else {
+            return Ok(());
+        };
+        let before = entries.len();
+        entries.retain(|entry| keep(entry));
+        let changed = entries.len() != before;
+        if entries.is_empty() {
+            self.projects.remove(&key);
+        }
+        if changed { self.save() } else { Ok(()) }
+    }
+
+    /// Removes one document from a Project's history.
+    pub fn remove(&mut self, project: &Path, document: &VisitedDocument) -> Result<()> {
+        self.retain_for_project(project, |entry| !entry.same_target(document))
+    }
+
+    fn save(&self) -> Result<()> {
+        let Some(store_path) = &self.store_path else {
+            return Ok(());
+        };
+        if let Some(parent) = store_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Creating data directory {}", parent.display()))?;
+        }
+        let text = serde_json::to_string_pretty(&self.projects)?;
+        fs::write(store_path, format!("{text}\n")).with_context(|| {
+            format!(
+                "Writing recently visited documents {}",
+                store_path.display()
+            )
+        })
+    }
+}
+
+/// The application-wide split between the Documentation location list and Recently visited.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DocumentationSplit {
+    store_path: Option<PathBuf>,
+    recently_visited_share: f32,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredDocumentationSplit {
+    recently_visited_share: f32,
+}
+
+impl DocumentationSplit {
+    /// Loads the split from the app's data directory under `XDG_DATA_HOME`.
+    pub fn open() -> Self {
+        let store_path =
+            data_dir().map(|dir| dir.join("repotics").join("documentation-sidebar.json"));
+        Self::load_from(store_path)
+    }
+
+    fn load_from(store_path: Option<PathBuf>) -> Self {
+        let share = store_path
+            .as_ref()
+            .and_then(|path| fs::read_to_string(path).ok())
+            .and_then(|text| serde_json::from_str::<StoredDocumentationSplit>(&text).ok())
+            .map(|stored| stored.recently_visited_share)
+            .filter(|share| valid_split_share(*share))
+            .unwrap_or(RECENTLY_VISITED_SHARE_DEFAULT);
+        Self {
+            store_path,
+            recently_visited_share: share,
+        }
+    }
+
+    /// The bottom pane's share of the sidebar area below the toolbar.
+    pub fn recently_visited_share(&self) -> f32 {
+        self.recently_visited_share
+    }
+
+    /// Sets the bottom pane's share and writes it to the data directory.
+    pub fn set_recently_visited_share(&mut self, share: f32) -> Result<()> {
+        if !valid_split_share(share) {
+            bail!("Documentation split share must be between 0 and 1, got {share}");
+        }
+        if share == self.recently_visited_share {
+            return Ok(());
+        }
+        self.recently_visited_share = share;
+        self.save()
+    }
+
+    fn save(&self) -> Result<()> {
+        let Some(store_path) = &self.store_path else {
+            return Ok(());
+        };
+        if let Some(parent) = store_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Creating data directory {}", parent.display()))?;
+        }
+        let stored = StoredDocumentationSplit {
+            recently_visited_share: self.recently_visited_share,
+        };
+        let text = serde_json::to_string_pretty(&stored)?;
+        fs::write(store_path, format!("{text}\n")).with_context(|| {
+            format!(
+                "Writing documentation sidebar split {}",
+                store_path.display()
+            )
+        })
+    }
+}
+
+fn valid_split_share(share: f32) -> bool {
+    share.is_finite() && share > 0.0 && share < 1.0
+}
+
+fn project_store_key(project: &Path) -> String {
+    project.to_string_lossy().into_owned()
+}
+
+fn visited_document_path(project: &Path, relative: &str) -> PathBuf {
+    let path = Path::new(relative);
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        project.join(path)
+    }
+}
+
+fn visited_document_exists(project: &Path, document: &VisitedDocument) -> bool {
+    match document {
+        VisitedDocument::Workspace { workspace, .. } => {
+            visited_document_path(project, workspace).is_file()
+        }
+        VisitedDocument::Project { path, .. } => visited_document_path(project, path).is_file(),
+    }
+}
+
 fn canonical_project(path: &Path) -> Option<PathBuf> {
     if !path.is_dir() {
         return None;
@@ -723,6 +1038,165 @@ mod tests {
                     .unwrap_or(gone_file.clone())
                     .as_path()
         }));
+    }
+
+    #[test]
+    fn recently_visited_documents_dedupe_cap_persist_and_prune() {
+        let temp = TempDir::new("repotics-visited").unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let store = root.join("data/recently-visited.json");
+        let mut recent = RecentDocuments::load_from(Some(store.clone()));
+        assert!(recent.entries(&root).is_empty());
+
+        let project_a = root.join("project-a");
+        let project_b = root.join("project-b");
+        fs::create_dir_all(&project_a).unwrap();
+        fs::create_dir_all(&project_b).unwrap();
+        let project_a = project_a.canonicalize().unwrap();
+        let project_b = project_b.canonicalize().unwrap();
+        let workspace = project_a.join("workspace.json");
+        write(&workspace, "{}");
+
+        for index in 0..22 {
+            let path = format!("docs-{index}.md");
+            write(&project_a.join(&path), "# Doc\n");
+            recent
+                .record(
+                    &project_a,
+                    VisitedDocument::project(path, format!("Doc {index}")),
+                )
+                .unwrap();
+        }
+        assert_eq!(recent.entries(&project_a).len(), VISITED_LIMIT);
+        assert_eq!(
+            recent.entries(&project_a)[0],
+            VisitedDocument::project("docs-21.md", "Doc 21")
+        );
+        assert!(
+            !recent
+                .entries(&project_a)
+                .iter()
+                .any(|entry| matches!(entry, VisitedDocument::Project { path, .. } if path == "docs-0.md" || path == "docs-1.md"))
+        );
+
+        recent
+            .record(
+                &project_a,
+                VisitedDocument::project("docs-10.md", "Doc 10 updated"),
+            )
+            .unwrap();
+        assert_eq!(
+            recent.entries(&project_a)[0],
+            VisitedDocument::project("docs-10.md", "Doc 10 updated")
+        );
+        assert_eq!(
+            recent
+                .entries(&project_a)
+                .iter()
+                .filter(|entry| matches!(entry, VisitedDocument::Project { path, .. } if path == "docs-10.md"))
+                .count(),
+            1
+        );
+        assert_eq!(recent.entries(&project_a).len(), VISITED_LIMIT);
+
+        recent
+            .record(
+                &project_a,
+                VisitedDocument::workspace("workspace.json", "section:0", "Overview", "Workspace"),
+            )
+            .unwrap();
+        assert_eq!(recent.entries(&project_a).len(), VISITED_LIMIT);
+        assert_eq!(
+            recent.entries(&project_a)[0],
+            VisitedDocument::workspace("workspace.json", "section:0", "Overview", "Workspace")
+        );
+
+        write(&project_b.join("b.md"), "# B\n");
+        recent
+            .record(&project_b, VisitedDocument::project("b.md", "B"))
+            .unwrap();
+        assert_eq!(recent.entries(&project_b).len(), 1);
+        assert_eq!(recent.entries(&project_a).len(), VISITED_LIMIT);
+
+        let recent = RecentDocuments::load_from(Some(store.clone()));
+        assert_eq!(recent.entries(&project_b).len(), 1);
+        assert_eq!(
+            recent.entries(&project_a)[0],
+            VisitedDocument::workspace("workspace.json", "section:0", "Overview", "Workspace")
+        );
+
+        let victim = recent
+            .entries(&project_a)
+            .iter()
+            .find_map(|entry| match entry {
+                VisitedDocument::Project { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .unwrap();
+        fs::remove_file(project_a.join(&victim)).unwrap();
+        let recent = RecentDocuments::load_from(Some(store.clone()));
+        assert!(!recent.entries(&project_a).iter().any(
+            |entry| matches!(entry, VisitedDocument::Project { path, .. } if path == &victim)
+        ));
+
+        fs::remove_file(&workspace).unwrap();
+        let mut recent = RecentDocuments::load_from(Some(store.clone()));
+        assert!(
+            !recent
+                .entries(&project_a)
+                .iter()
+                .any(|entry| matches!(entry, VisitedDocument::Workspace { .. }))
+        );
+        let kept = recent
+            .entries(&project_a)
+            .first()
+            .and_then(|entry| match entry {
+                VisitedDocument::Project { path, .. } => Some(path.clone()),
+                _ => None,
+            })
+            .unwrap();
+        recent
+            .retain_for_project(
+                &project_a,
+                |entry| matches!(entry, VisitedDocument::Project { path, .. } if path == &kept),
+            )
+            .unwrap();
+        assert_eq!(recent.entries(&project_a).len(), 1);
+        assert_eq!(recent.entries(&project_b).len(), 1);
+        let reloaded = RecentDocuments::load_from(Some(store));
+        assert_eq!(reloaded.entries(&project_a).len(), 1);
+        assert_eq!(reloaded.entries(&project_b).len(), 1);
+    }
+
+    #[test]
+    fn documentation_split_persists_and_falls_back_to_default() {
+        let temp = TempDir::new("repotics-docs-split").unwrap();
+        let store = temp.path().join("data/documentation-sidebar.json");
+        let mut split = DocumentationSplit::load_from(Some(store.clone()));
+        assert_eq!(
+            split.recently_visited_share(),
+            RECENTLY_VISITED_SHARE_DEFAULT
+        );
+
+        split.set_recently_visited_share(0.42).unwrap();
+        let reloaded = DocumentationSplit::load_from(Some(store.clone()));
+        assert_eq!(reloaded.recently_visited_share(), 0.42);
+
+        for invalid in [0.0, 1.0, -0.2, 1.5, f32::NAN, f32::INFINITY] {
+            assert!(split.set_recently_visited_share(invalid).is_err());
+        }
+        assert_eq!(split.recently_visited_share(), 0.42);
+
+        fs::write(&store, "{not json").unwrap();
+        assert_eq!(
+            DocumentationSplit::load_from(Some(store.clone())).recently_visited_share(),
+            RECENTLY_VISITED_SHARE_DEFAULT
+        );
+        fs::write(&store, "{\"recently_visited_share\": 1.5}").unwrap();
+        assert_eq!(
+            DocumentationSplit::load_from(Some(store)).recently_visited_share(),
+            RECENTLY_VISITED_SHARE_DEFAULT
+        );
     }
 
     #[cfg(unix)]
