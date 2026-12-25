@@ -13,7 +13,7 @@ A directory containing source code that holds zero or more **Workspace file**s. 
 _Avoid_: folder
 
 **Project index**:
-The derived catalog of a **Project**'s files and the **View**s, documentation sections and decisions of its loaded **Workspace file**s that **Quick open** searches. **Project** files remain the source of truth; deleting the index changes nothing about the project.
+The derived catalog of a **Project**'s files and the **View**s, documentation sections and ADRs of its loaded **Workspace file**s that **Quick open** searches. **Project** files remain the source of truth; deleting the index changes nothing about the project.
 _Avoid_: project cache, cache database
 
 **Workspace file**:
@@ -36,7 +36,7 @@ The in-window dialog that *About* opens: Repotics's name, version, description, 
 _Avoid_: about box, about window, about panel
 
 **Workspace overview**:
-The curated summary of a loaded **Workspace**: its name, description, **Workspace file** path and kind, last modified date, and counts of people, software systems, elements, relationships, **View**s, documentation sections and decisions. The Dashboard and the **Overview dialog** show it.
+The curated summary of a loaded **Workspace**: its name, description, **Workspace file** path and kind, last modified date, and counts of people, software systems, elements, relationships, **View**s, documentation sections and ADRs. The Dashboard and the **Overview dialog** show it.
 _Avoid_: metadata, meta information, workspace card
 
 **Workspace selector**:
@@ -52,7 +52,7 @@ The **Overview dialog**'s summary of a **Project** with no loaded **Workspace**:
 _Avoid_: project info, project summary
 
 **Quick open**:
-The surface that lists a **Project**'s files and the **View**s, documentation sections and decisions of its loaded **Workspace file**s filtered by a typed query, and opens the selected result. It is not the **Command palette**.
+The surface that lists a **Project**'s files and the **View**s, documentation sections and ADRs of its loaded **Workspace file**s filtered by a typed query, and opens the selected result. It is not the **Command palette**.
 _Avoid_: completion interface, command palette (that lists **Application command**s), file picker (that is the operating system's dialog)
 
 **Shortcut**:
@@ -90,7 +90,7 @@ _Avoid_: recent workspace (that is the model), recent file
 The **Menu bar**'s menu for layout editing: *Undo*, *Redo*, *Edit layout*, *Done editing*, *Calculate layout*, the *Align* submenu and the *Distribute* submenu.
 
 **View menu**:
-The **Menu bar**'s menu for reader pages and tools: *Dashboard*, *C4*, *Documentation*, *Decisions*, *Toggle theme* and *Command palette*.
+The **Menu bar**'s menu for reader pages and tools: *Dashboard*, *C4*, *Documentation*, *ADRs*, *Toggle theme* and *Command palette*.
 
 **Help menu**:
 The Linux **Menu bar**'s menu holding *About*. macOS puts *About* in the **Application menu** and has no Help menu.
@@ -100,7 +100,7 @@ The menu operation that closes Repotics, listed as *Quit Repotics* in the macOS 
 _Avoid_: exit
 
 **Workspace scope**:
-The kind of workspace Structurizr records in `configuration.scope`. A landscape scoped workspace maps the people and software systems of an enterprise and holds no containers, and no documentation or decisions of a software system. A software system scoped workspace details one software system. An unscoped workspace sets no scope. Repotics renders a lone workspace of any scope, or a set: one landscape scoped workspace, where the reader lands, and the software system scoped workspaces it maps.
+The kind of workspace Structurizr records in `configuration.scope`. A landscape scoped workspace maps the people and software systems of an enterprise and holds no containers, and no documentation or ADRs of a software system. A software system scoped workspace details one software system. An unscoped workspace sets no scope. Repotics renders a lone workspace of any scope, or a set: one landscape scoped workspace, where the reader lands, and the software system scoped workspaces it maps.
 _Avoid_: workspace type, workspace kind, team workspace, enterprise workspace
 
 **Workspace trail**:
@@ -184,19 +184,19 @@ Following an element from the view it appears in to the view that details it: a 
 _Avoid_: zoom in (that is the viewport), navigation (the view drawer)
 
 **Element link**:
-The `url` an element or relationship carries in the workspace. It points to a view, a documentation section or a decision in the same workspace, or outside it altogether. In a set, a `{workspace:N}/…` link, or an absolute URL to a `workspace.json` or `workspace.dsl` that the build follows, points into another workspace of the set; every other link resolves against the workspace that carries it. When an element offers several destinations (its link, drill-down views, its documentation), the reader chooses among them, with the link listed first.
+The `url` an element or relationship carries in the workspace. It points to a view, a documentation section or an ADR in the same workspace, or outside it altogether. In a set, a `{workspace:N}/…` link, or an absolute URL to a `workspace.json` or `workspace.dsl` that the build follows, points into another workspace of the set; every other link resolves against the workspace that carries it. When an element offers several destinations (its link, drill-down views, its documentation), the reader chooses among them, with the link listed first.
 _Avoid_: hyperlink, href
 
 **Activation target**:
-One destination that activating an element, a relationship or a Mermaid diagram's flowchart node offers the reader, by pointer or by keyboard. An element offers its element link, its drill-down views, its image views, its documentation, its decisions and then its properties whose value is an `http(s)` URL, each destination once and never the view on screen; a relationship offers its element link and its `http(s)` properties; a flowchart node offers the link its `click` line names. An item with no activation targets is inert.
+One destination that activating an element, a relationship or a Mermaid diagram's flowchart node offers the reader, by pointer or by keyboard. An element offers its element link, its drill-down views, its image views, its documentation, its ADRs and then its properties whose value is an `http(s)` URL, each destination once and never the view on screen; a relationship offers its element link and its `http(s)` properties; a flowchart node offers the link its `click` line names. An item with no activation targets is inert.
 _Avoid_: hotspot, link (one target kind), activation (a sequence diagram's is an activation bar)
 
 **Target kind**:
-What an activation target leads to: a view, the documentation, the decisions, a workspace or a link. A workspace is another workspace of the set, which opens in the same tab at the view or page the element link names, or else at its default view; a software system whose name matches a software system scoped workspace of the set leads to it even with no element link. A link is either an element link that leads outside the workspace or an `http(s)` property, and opens in a new tab.
+What an activation target leads to: a view, the documentation, the ADRs, a workspace or a link. A workspace is another workspace of the set, which opens in the same tab at the view or page the element link names, or else at its default view; a software system whose name matches a software system scoped workspace of the set leads to it even with no element link. A link is either an element link that leads outside the workspace or an `http(s)` property, and opens in a new tab.
 _Avoid_: target type, link type
 
 **Target menu**:
-The menu that lists an item's activation targets at the point of activation when the item offers more than one, each labeled by view title, "Documentation", "Decisions", the workspace's name or the link's host. An item with one activation target follows it straight away.
+The menu that lists an item's activation targets at the point of activation when the item offers more than one, each labeled by view title, "Documentation", "ADRs", the workspace's name or the link's host. An item with one activation target follows it straight away.
 _Avoid_: context menu, dropdown
 
 **Indicator**:
@@ -297,31 +297,35 @@ The dashed line edit mode draws while a dragged element or vertex lines up with 
 _Avoid_: smart guide, snap line
 
 **Documentation scope**:
-The workspace, a software system, a container or a component, with the documentation sections and decisions it carries. The documentation page holds the sections of every documentation scope in one tree that follows the model, and the decisions page holds the decisions of every documentation scope in one list. An element offers its own documentation scope, and an instance offers the one of the element it instantiates.
+The workspace, a software system, a container or a component, with the documentation sections and ADRs it carries. The documentation page holds the sections of every documentation scope in one tree that follows the model, and the ADRs page holds the ADRs of every documentation scope in one list when the loaded **Workspace** carries any. An element offers its own documentation scope, and an instance offers the one of the element it instantiates.
 _Avoid_: scope (that is a workspace scope), element documentation, docs scope
 
+**ADR**:
+An architecture decision record. The loaded **Workspace**'s ADRs take precedence on the ADRs page; when it carries none, the page shows **Project ADR**s instead.
+_Avoid_: decision, decision record
+
 **Project document**:
-A Markdown file in a **Project** that the documentation page renders. A project document under an `adr` directory is a **Project ADR** and appears on the decisions page instead.
+A Markdown file in a **Project** that the documentation page renders. A project document under an `adr` directory is a **Project ADR** and appears on the ADRs page when the loaded **Workspace** carries no ADRs.
 _Avoid_: loose document, external doc, workspace documentation (that is documentation a **Workspace** carries)
 
 **Project ADR**:
-A **Project document** under an `adr` directory, shown in a separate project group on the decisions page rather than mixed with workspace decisions.
+A **Project document** under an `adr` directory, shown on the ADRs page when the loaded **Workspace** carries no ADRs.
 _Avoid_: project decision record, external ADR
 
 **Diagram card**:
-The card a documentation section or decision shows in place of a Mermaid block or an embedded view: the diagram's type, its title and a link that opens it on the C4 page. The documentation page draws no diagram.
+The card a documentation section or ADR shows in place of a Mermaid block or an embedded view: the diagram's type, its title and a link that opens it on the C4 page. The documentation page draws no diagram.
 _Avoid_: preview, thumbnail, embed
 
 **Collapsed section**:
 A block of documentation the reader opens and closes by its summary, written as GitHub's `<details>` or AsciiDoc's `[%collapsible]` block. A heading inside it opens no page and stays out of the documentation menu, and a link to that heading opens every collapsed section around it.
 _Avoid_: toggle, accordion, details block
 
-**Decision graph**:
-The drawing beside the decisions menu that shows how decisions link to one another: a dot per decision, colored by its status, and a lane for each decision that later decisions link to.
+**ADR graph**:
+The drawing beside the ADRs menu that shows how ADRs link to one another: a dot per ADR, colored by its status, and a lane for each ADR that later ADRs link to.
 _Avoid_: timeline, history graph
 
 **Lane**:
-The vertical line in the decision graph that runs from a decision up to the newest decision that links to it. A decision that supersedes or amends the lane's newest decision continues the same lane instead of opening its own, so every stretch of a lane is a real link. A second decision that supersedes or amends a decision on the lane joins it from a lane of its own, with an elbow that runs down the lane to that decision; a decision that references it joins the lane with a short elbow.
+The vertical line in the ADR graph that runs from an ADR up to the newest ADR that links to it. An ADR that supersedes or amends the lane's newest ADR continues the same lane instead of opening its own, so every stretch of a lane is a real link. A second ADR that supersedes or amends an ADR on the lane joins it from a lane of its own, with an elbow that runs down the lane to that ADR; an ADR that references it joins the lane with a short elbow.
 _Avoid_: branch, track
 
 **Branding**:
@@ -333,7 +337,7 @@ The message at the bottom right of the page that tells the reader what the page 
 _Avoid_: snackbar, banner, bar, notification
 
 **Runtime**:
-The code and styles every page of a Renderizr version runs, the same byte for byte whatever workspace it renders. The documentation runtime is the part only the documentation and decisions pages need, so a render whose workspaces have neither leaves it out.
+The code and styles every page of a Renderizr version runs, the same byte for byte whatever workspace it renders. The documentation runtime is the part only the documentation and ADRs pages need, so a render whose workspaces have neither leaves it out.
 _Avoid_: bundle, app, engine (that is what draws a view)
 
 **Workspace payload**:

@@ -14,6 +14,8 @@ Amended by [44. Replace the Dashboard workspace list with a workspace selector](
 
 Amended by [45. Rename the Diagrams tab to C4 and group views by type](0045-rename-diagrams-tab-to-c4-and-group-views-by-type.md): the Diagrams tab is the C4 tab.
 
+Amended by [46. Rename Decisions to ADRs and prefer workspace ADRs](0046-rename-decisions-to-adrs-and-prefer-workspace-adrs.md): the Decisions tab is the ADRs tab and shows workspace ADRs in preference to Project ADRs.
+
 ## Context
 
 Renderizr opened one `workspace.json` named on the command line or found at a default path, so it could not open a directory with no workspace or choose among several workspace files. Authors organize code in a project directory holding zero or more workspace files, and Structurizr authors commonly write `workspace.dsl` rather than `workspace.json`. The Dashboard gives the application a project-level starting page for workspace selection and, later, suggested manual actions.

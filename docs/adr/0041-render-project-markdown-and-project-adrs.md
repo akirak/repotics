@@ -4,7 +4,11 @@ Date: 2026-12-25
 
 ## Status
 
-Accepted; amends [ADR 36](0036-open-a-project-before-a-workspace.md)
+Amended
+
+Amended by [46. Rename Decisions to ADRs and prefer workspace ADRs](0046-rename-decisions-to-adrs-and-prefer-workspace-adrs.md): the ADRs page shows workspace ADRs when the loaded workspace carries any, otherwise Project ADRs, and drops the separate Project ADRs group.
+
+Amends [36. Open a project before a workspace](0036-open-a-project-before-a-workspace.md): Project documents and Project ADRs appear without a selected workspace.
 
 ## Context
 

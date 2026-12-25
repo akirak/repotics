@@ -3535,9 +3535,9 @@ impl RepoticsApp {
                     EmptyState::new(
                         "no-decisions",
                         IconName::GitBranch,
-                        "No decisions in this project",
+                        "No ADRs in this project",
                     )
-                    .body("Decision records appear here from workspace.json and Markdown under an adr directory."),
+                    .body("ADRs appear here from the loaded workspace, or from Markdown under an adr directory when the workspace has none."),
                 )
                 .into_any_element();
         }
@@ -3551,27 +3551,33 @@ impl RepoticsApp {
                     .is_none_or(|scope| decision.scope_key == scope)
             })
             .collect();
-        let selected_workspace = match &self.selected_decision {
+        let workspace_adrs_active = !workspace_decisions.is_empty();
+        let explicit_workspace = match &self.selected_decision {
             Some(SelectedDecision::Workspace(key)) => filtered
                 .iter()
                 .copied()
                 .find(|decision| &decision.key == key),
             _ => None,
         };
-        let selected_project = match &self.selected_decision {
+        let explicit_project = match &self.selected_decision {
             Some(SelectedDecision::Project(path)) => {
                 project_adrs.iter().copied().find(|adr| &adr.path == path)
             }
             _ => None,
         };
-        let (selected_workspace, selected_project) =
-            if selected_workspace.is_some() || selected_project.is_some() {
-                (selected_workspace, selected_project)
-            } else if let Some(decision) = filtered.first().copied() {
+        let (selected_workspace, selected_project) = if workspace_adrs_active {
+            if let Some(adr) = explicit_project {
+                (None, Some(adr))
+            } else if let Some(decision) = explicit_workspace {
                 (Some(decision), None)
             } else {
-                (None, project_adrs.first().copied())
-            };
+                (filtered.first().copied(), None)
+            }
+        } else if let Some(adr) = explicit_project.or_else(|| project_adrs.first().copied()) {
+            (None, Some(adr))
+        } else {
+            (None, None)
+        };
         let selected_key = selected_workspace
             .map(|decision| SelectedDecision::Workspace(decision.key.clone()))
             .or_else(|| selected_project.map(|adr| SelectedDecision::Project(adr.path.clone())));
@@ -3663,30 +3669,12 @@ impl RepoticsApp {
             })
             .collect();
 
-        let mut list = div()
-            .flex()
-            .flex_col()
-            .gap_0p5()
-            .p_2()
-            .children(workspace_rows);
-        if !project_adrs.is_empty() {
-            let group_header = div()
-                .px(px(12.0))
-                .text_size(theme.text_size(TextSize::Xs))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(colors.fg_subtle)
-                .child("Project ADRs");
-            let group_header = if filtered.is_empty() {
-                group_header
-            } else {
-                group_header
-                    .mt_2()
-                    .pt_2()
-                    .border_t_1()
-                    .border_color(colors.border)
-            };
-            list = list.child(group_header).children(project_rows);
-        }
+        let (rows, total) = if workspace_adrs_active {
+            (workspace_rows, filtered.len())
+        } else {
+            (project_rows, project_adrs.len())
+        };
+        let list = div().flex().flex_col().gap_0p5().p_2().children(rows);
 
         let sidebar = div()
             .w(px(360.0))
@@ -3715,13 +3703,13 @@ impl RepoticsApp {
                                 div()
                                     .text_size(theme.text_size(TextSize::Sm))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Decisions"),
+                                    .child("ADRs"),
                             )
                             .child(
                                 div()
                                     .text_size(theme.text_size(TextSize::Xs))
                                     .text_color(colors.fg_subtle)
-                                    .child((filtered.len() + project_adrs.len()).to_string()),
+                                    .child(total.to_string()),
                             ),
                     )
                     .when_some(filter_control, |header, control| header.child(control)),
@@ -4001,7 +3989,7 @@ impl RepoticsApp {
                 ("Relationships", counts.relationships),
                 ("Views", counts.views),
                 ("Docs", counts.documentation_sections),
-                ("Decisions", counts.decisions),
+                ("ADRs", counts.decisions),
             ],
             cx,
         )
@@ -4124,7 +4112,7 @@ impl RepoticsApp {
                 IconName::FolderOpen,
                 "No workspace selected",
             )
-            .body("Choose a workspace file to open its diagrams, documentation and decisions.");
+            .body("Choose a workspace file to open its views, documentation and ADRs.");
             if let Some(selector) = self.workspace_selector(cx) {
                 empty = empty.action(selector);
             }
@@ -4280,7 +4268,7 @@ impl RepoticsApp {
                             .text_size(theme.text_size(TextSize::Md))
                             .text_color(colors.fg_muted)
                             .child(
-                                "Open a project directory to browse its workspaces, documentation and decisions.",
+                                "Open a project directory to browse its workspaces, documentation and ADRs.",
                             ),
                     )
                     .child(
@@ -4480,7 +4468,7 @@ fn quick_open_item_parts(item: &QuickOpenItem) -> (String, String, String, Tone)
             let (badge, tone) = match object.kind {
                 WorkspaceObjectKind::View => ("View", Tone::Info),
                 WorkspaceObjectKind::Documentation => ("Documentation", Tone::Info),
-                WorkspaceObjectKind::Decision => ("Decision", Tone::Info),
+                WorkspaceObjectKind::Decision => ("ADR", Tone::Info),
             };
             let description = if object.detail.trim().is_empty() {
                 object.workspace_path.clone()

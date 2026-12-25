@@ -8,6 +8,8 @@ Amended
 
 Amended by [45. Rename the Diagrams tab to C4 and group views by type](0045-rename-diagrams-tab-to-c4-and-group-views-by-type.md): a View opens on the C4 page.
 
+Amended by [46. Rename Decisions to ADRs and prefer workspace ADRs](0046-rename-decisions-to-adrs-and-prefer-workspace-adrs.md): Quick open labels workspace decision records ADRs and keeps Project ADR files selectable.
+
 ## Context
 
 Authors navigate a **Project** from its Dashboard, but cannot jump directly to a file, **View**, documentation section or decision from the keyboard. VS Code's quick open suggests a `Ctrl-P`/`Cmd-P` surface for project files, while Renderizr also has workspace objects worth finding.

@@ -1490,7 +1490,7 @@ fn append_docs(
             .clone()
             .filter(|title| !title.trim().is_empty())
             .or_else(|| first_heading(&decision.content))
-            .unwrap_or_else(|| format!("Decision {number}"));
+            .unwrap_or_else(|| format!("ADR {number}"));
         decisions.push(Decision {
             key: format!("{scope_key}:{}", number),
             scope_key: scope_key.to_string(),

@@ -52,6 +52,7 @@ pub(crate) enum ApplicationCommand {
 impl ApplicationCommand {
     /// Every application command in title order.
     pub(crate) const ALL: [Self; 22] = [
+        Self::Decisions,
         Self::AlignBottom,
         Self::AlignHorizontalCenters,
         Self::AlignLeft,
@@ -61,7 +62,6 @@ impl ApplicationCommand {
         Self::Diagrams,
         Self::CalculateLayout,
         Self::Dashboard,
-        Self::Decisions,
         Self::DiscardChanges,
         Self::DistributeHorizontally,
         Self::DistributeVertically,
@@ -86,7 +86,7 @@ impl ApplicationCommand {
             Self::AlignVerticalCenters => "Align vertical centers",
             Self::CalculateLayout => "Calculate layout",
             Self::Dashboard => "Dashboard",
-            Self::Decisions => "Decisions",
+            Self::Decisions => "ADRs",
             Self::Diagrams => "C4",
             Self::DiscardChanges => "Discard changes",
             Self::DistributeHorizontally => "Distribute horizontally",

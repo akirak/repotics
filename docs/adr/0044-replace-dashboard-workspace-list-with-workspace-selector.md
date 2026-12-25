@@ -4,7 +4,9 @@ Date: 2026-12-25
 
 ## Status
 
-Accepted
+Amended
+
+Amended by [46. Rename Decisions to ADRs and prefer workspace ADRs](0046-rename-decisions-to-adrs-and-prefer-workspace-adrs.md): the Workspace overview counts *ADRs*.
 
 Amends [36. Open a project before a workspace](0036-open-a-project-before-a-workspace.md): the Dashboard shows a **Workspace overview** and a **Workspace selector** instead of the workspace file list.
 
