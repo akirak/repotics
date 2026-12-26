@@ -84,7 +84,7 @@
               desktopItem = pkgs.makeDesktopItem {
                 name = "repotics";
                 desktopName = "Repotics";
-                comment = "Bring engineering principles to indie projects";
+                comment = "A workbench for software development";
                 exec = "repotics";
                 categories = [ "Development" ];
                 terminal = false;
