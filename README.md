@@ -4,7 +4,7 @@
 
 Bring engineering principles to indie projects. From onboarding to production. A software workbench for making the project sane. A kitchen sink for best practices.
 
-A project companion for developers who want to build software properly, without having to become experts in every aspect of software engineering. A companion to your favorite editor or even Devin, and not a comprehensive ADE that you have to always keep running.
+A project companion for developers who want to build software properly, without having to become experts in every aspect of software engineering. A companion to your favorite editor or even Devin, and not a comprehensive ADE that you always have to keep running.
 
 Repotics is a native desktop application in Rust built with GPUI. It opens a project directory, browses project documentation and ADRs, finds [Structurizr](https://structurizr.com/) workspace JSON or DSL files, draws their views on a GPUI canvas with [FerrumFlow](https://github.com/tu6ge/ferrum-flow), and edits stored layouts in JSON workspaces.
 
