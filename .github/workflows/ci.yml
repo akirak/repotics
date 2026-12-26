@@ -9,6 +9,7 @@ on:
     types: [opened, edited, reopened, synchronize]
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
