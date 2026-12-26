@@ -2162,7 +2162,7 @@ dependencies = [
 [[package]]
 name = "ferrum-flow"
 version = "0.3.1"
-source = "git+https://github.com/akirak/ferrum-flow?branch=renderizr#22fc3a116fd91bbe1bdc31f815110009d335cda7"
+source = "git+https://github.com/akirak/ferrum-flow?branch=develop#59ef9fb451eb1712e71b8a2e30b8a41d4802ca16"
 dependencies = [
  "anyhow",
  "futures",
