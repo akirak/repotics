@@ -64,20 +64,8 @@
                 pname = "repotics";
                 version = "3.6.0";
                 inherit src;
-                # ferrum-flow's current renderizr branch commit bumped to gpui-pre
-                # 0.3.10 without adding paint_image's image_bounds argument.
-                # Patch the pinned checkout until upstream carries the fix.
                 cargoVendorDir = craneLib.vendorCargoDeps {
                   inherit src;
-                  overrideVendorGitCheckout =
-                    _: drv:
-                    pkgs.runCommandLocal "ferrum-flow-patched-checkout" { } ''
-                      cp -r --no-preserve=mode ${drv} $out
-                      chmod -R u+w $out
-                      ${pkgs.gnused}/bin/sed -i \
-                        's/window\.paint_image(bounds, Corners::default(), Arc::clone(\&bitmap), 0, false)/window.paint_image(bounds, bounds, Corners::default(), Arc::clone(\&bitmap), 0, false)/' \
-                        $out/ferrum-flow-0.3.1/src/plugins/background.rs
-                    '';
                 };
                 nativeBuildInputs = [ pkgs.pkg-config ];
                 buildInputs = with pkgs; [
