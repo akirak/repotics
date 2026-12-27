@@ -2,7 +2,7 @@
 
 [![ci](https://img.shields.io/github/actions/workflow/status/akirak/repotics/ci.yml?branch=main&label=ci&style=flat-square)](https://github.com/akirak/repotics/actions/workflows/ci.yml) [![license](https://img.shields.io/github/license/akirak/repotics?style=flat-square)](LICENSE)
 
-Bring engineering principles to indie projects. From onboarding to production. A software workbench for making the project sane. A kitchen sink for best practices.
+Bring engineering principles to indie projects. From onboarding to production. A software workbench for making the project sane. A kitchen sink for best practices. **Understand your system before you ship it.**
 
 A project companion for developers who want to build software properly, without having to become experts in every aspect of software engineering. A companion to your favorite editor or even Devin, and not a comprehensive ADE that you always have to keep running.
 
