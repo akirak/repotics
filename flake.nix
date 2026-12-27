@@ -36,6 +36,7 @@
           lib,
           craneLib,
           commonArgs,
+          runtimeLibs,
           ...
         }:
         {
@@ -47,6 +48,16 @@
             craneLib = (inputs.crane.mkLib pkgs).overrideToolchain (
               pkgs: pkgs.rust-bin.${rustChannel}.${rustVersion}.${rustProfile}
             );
+            runtimeLibs = with pkgs; [
+              vulkan-loader
+              wayland
+              libxkbcommon
+              libx11
+              libxcb
+              libxcursor
+              libxi
+              libxrandr
+            ];
             commonArgs =
               let
                 src = lib.fileset.toSource {
@@ -98,8 +109,16 @@
                   cargoArtifacts = craneLib.buildDepsOnly commonArgs;
                   nativeBuildInputs = commonArgs.nativeBuildInputs ++ [
                     pkgs.copyDesktopItems
+                    pkgs.makeWrapper
                   ];
                   desktopItems = [ desktopItem ];
+                  # GPUI loads libvulkan and wayland/xkbcommon libraries via
+                  # dlopen at runtime, so they must be reachable through
+                  # LD_LIBRARY_PATH.
+                  postInstall = ''
+                    wrapProgram $out/bin/repotics \
+                      --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath runtimeLibs}
+                  '';
                 }
               );
 
@@ -133,18 +152,7 @@
               pkgs.rust-bin.${rustChannel}.${rustVersion}.rust-src
             }/lib/rustlib/src/rust/library";
             LIBCLANG_PATH = "${pkgs.libclang.lib}/lib";
-            # GPUI loads libvulkan and wayland/xkbcommon libraries via dlopen at
-            # runtime, so they must be reachable through LD_LIBRARY_PATH.
-            LD_LIBRARY_PATH = lib.makeLibraryPath [
-              pkgs.vulkan-loader
-              pkgs.wayland
-              pkgs.libxkbcommon
-              pkgs.libx11
-              pkgs.libxcb
-              pkgs.libxcursor
-              pkgs.libxi
-              pkgs.libxrandr
-            ];
+            LD_LIBRARY_PATH = lib.makeLibraryPath runtimeLibs;
           };
 
           checks = {
