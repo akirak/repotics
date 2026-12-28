@@ -2,6 +2,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    ops::Range,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -13,12 +14,11 @@ use std::{
 use ely_gpui_component::{
     buttons::{Button, ButtonVariant, IconButton},
     data_display::{Badge, Tone},
-    documents::{Diagram, MarkdownRenderer},
+    documents::Diagram,
     feedback::{EmptyState, ErrorView, Toast, ToastViewport, Toaster},
     forms::{Checkbox, Choice, Down, Enter, Input, InputEvent, Select, TextInput, Up},
     layout::{Accordion, AccordionItem, ScrollArea, SplitPane},
     lists::{ListItem, TreeNode, TreeSelect},
-    navigation::{Sections, TableOfContents},
     overlays::Dialog,
     primitives::{
         Backdrop, Divider, FocusRing, FocusScope, Icon, IconName, Image as ElyImage, Severity,
@@ -34,10 +34,13 @@ use ferrum_flow::FlowCanvas;
 use gpui::WeakEntity;
 use gpui::{
     Action, AnyElement, App, AppContext as _, Axis, Bounds, Context, Entity, FocusHandle,
-    FontWeight, IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem, Modifiers, MouseButton,
-    MouseDownEvent, ObjectFit, ParentElement, PathPromptOptions, PlatformInput, Render, Role,
-    SharedString, Size, Styled, Subscription, SystemMenuType, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, actions, anchored, div, point, prelude::*, px, size,
+    FontWeight, IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton, ObjectFit,
+    ParentElement, PathPromptOptions, Render, Role, SharedString, Size, Styled, Subscription,
+    SystemMenuType, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, point,
+    prelude::*, px, size,
+};
+use gpui_kit::base::{
+    MarkdownExtensions, SelectionFormat, TextSelection, TextSelectionLayer, TextView, TextViewState,
 };
 
 use crate::{
@@ -47,7 +50,7 @@ use crate::{
         PaletteEntry, QUICK_OPEN_SHORTCUT, QUIT_SHORTCUT, filter_commands,
     },
     diagram::{self, AlignKind, DistributeKind},
-    document,
+    document, document_view,
     menu::{self, MenuEntry, MenuPlatform},
     model::{Decision, DocSection, ElementKind, LoadedWorkspace, ResolvedView, ViewType},
     project::{
@@ -234,12 +237,14 @@ pub struct RepoticsApp {
     doc_include_subfolders: bool,
     documentation_split: DocumentationSplit,
     decision_filter: Option<String>,
+    window_id: gpui::WindowId,
     doc_scroll: gpui::ScrollHandle,
-    doc_sections: Entity<Sections>,
+    doc_text_state: Entity<TextViewState>,
+    doc_markdown_extensions: MarkdownExtensions,
+    doc_code_highlighter: document_view::CodeHighlighter,
     doc_toc_open: bool,
     doc_toc_focus: FocusHandle,
     doc_toc_previous_focus: Option<FocusHandle>,
-    pending_toc_scroll: Option<(SharedString, gpui::Point<gpui::Pixels>)>,
     root_focus: FocusHandle,
     palette_open: bool,
     palette_input: Entity<TextInput>,
@@ -274,7 +279,10 @@ impl RepoticsApp {
     pub fn new(options: StartupOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let toaster = cx.new(|_| Toaster::default());
         let doc_scroll = gpui::ScrollHandle::new();
-        let doc_sections = cx.new(|_| Sections::new(doc_scroll.clone()));
+        let doc_text_state = cx.new(|cx| TextViewState::markdown("", cx));
+        let doc_markdown_extensions = document_view::markdown_extensions();
+        let doc_code_highlighter = document_view::code_block_highlighter(&cx.theme().colors.syntax);
+        let window_id = window.window_handle().window_id();
         let palette_input = cx.new(|cx| {
             TextInput::new(window, cx)
                 .placeholder("Type a command")
@@ -355,12 +363,14 @@ impl RepoticsApp {
             doc_include_subfolders: false,
             documentation_split: DocumentationSplit::open(),
             decision_filter: None,
+            window_id,
             doc_scroll,
-            doc_sections,
+            doc_text_state,
+            doc_markdown_extensions,
+            doc_code_highlighter,
             doc_toc_open: false,
             doc_toc_focus,
             doc_toc_previous_focus: None,
-            pending_toc_scroll: None,
             root_focus,
             palette_open: false,
             palette_input,
@@ -558,10 +568,7 @@ impl RepoticsApp {
         self.document_location = None;
         self.active_closable_tab = None;
         self.decision_filter = None;
-        self.doc_toc_open = false;
-        self.doc_scroll.set_offset(point(px(0.0), px(0.0)));
-        let scroll = self.doc_scroll.clone();
-        self.doc_sections = cx.new(|_| Sections::new(scroll));
+        self.reset_doc_scroll(cx);
     }
 
     fn load_selected_workspace(
@@ -715,9 +722,7 @@ impl RepoticsApp {
                 };
                 self.selected_document = selected_document;
                 self.document_location = document_location;
-                self.doc_scroll.set_offset(point(px(0.0), px(0.0)));
-                let scroll = self.doc_scroll.clone();
-                self.doc_sections = cx.new(|_| Sections::new(scroll));
+                self.reset_doc_scroll(cx);
                 self.index_loaded_workspace(&path, &workspace, cx);
                 self.workspace = Some(workspace);
                 self.sync_closable_tabs();
@@ -2625,6 +2630,7 @@ impl RepoticsApp {
         }
         self.edit_mode = false;
         self.dirty.store(false, Ordering::Relaxed);
+        self.clear_doc_selection(cx);
         self.active_closable_tab = None;
         self.page = page;
         if page == AppPage::Documentation {
@@ -2652,6 +2658,7 @@ impl RepoticsApp {
         }
         self.edit_mode = false;
         self.dirty.store(false, Ordering::Relaxed);
+        self.clear_doc_selection(cx);
         self.active_closable_tab = None;
         self.page = AppPage::Documentation;
         true
@@ -2736,6 +2743,8 @@ impl RepoticsApp {
         let was_dirty = self.edit_mode && self.dirty.load(Ordering::Relaxed);
         self.dark = !self.dark;
         ElyTheme::set_mode_now(if self.dark { Mode::Dark } else { Mode::Light }, cx);
+        self.doc_code_highlighter =
+            document_view::code_block_highlighter(&cx.theme().colors.syntax);
         if self.page == AppPage::Diagrams && self.resolved_view.is_some() {
             self.load_view(
                 self.current_view.clone(),
@@ -2752,13 +2761,93 @@ impl RepoticsApp {
         cx.notify();
     }
 
+    fn clear_doc_selection(&mut self, cx: &mut Context<Self>) {
+        self.doc_text_state
+            .update(cx, |state, cx| state.clear_selection(cx));
+        TextSelection::clear_for_window(self.window_id, cx);
+    }
+
+    fn reset_doc_text_state(&mut self, cx: &mut Context<Self>) {
+        self.doc_text_state = cx.new(|cx| TextViewState::markdown("", cx));
+        TextSelection::clear_for_window(self.window_id, cx);
+    }
+
     fn reset_doc_scroll(&mut self, cx: &mut Context<Self>) {
         self.doc_scroll.set_offset(point(px(0.0), px(0.0)));
-        let scroll = self.doc_scroll.clone();
-        self.doc_sections = cx.new(|_| Sections::new(scroll));
+        self.reset_doc_text_state(cx);
         self.doc_toc_open = false;
         self.doc_toc_previous_focus = None;
-        self.pending_toc_scroll = None;
+    }
+
+    fn clear_selection_on_escape(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+            self.doc_text_state
+                .update(cx, |state, cx| state.clear_selection(cx));
+            TextSelection::clear(window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    fn reveal_heading_source(
+        &mut self,
+        source_range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.try_reveal_heading_source(&source_range, cx) {
+            return;
+        }
+        let state_id = self.doc_text_state.entity_id();
+        self.schedule_heading_reveal_retry(source_range, state_id, 60, window, cx);
+    }
+
+    fn try_reveal_heading_source(
+        &mut self,
+        source_range: &Range<usize>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.doc_text_state.update(cx, |state, cx| {
+            let rendered = state.rendered_text();
+            if rendered.source().get(source_range.clone()).is_none() {
+                return false;
+            }
+            if let Some(range) = rendered.range_for_source(source_range.clone()) {
+                let _ = state.reveal_range(range, cx);
+            }
+            true
+        })
+    }
+
+    fn schedule_heading_reveal_retry(
+        &mut self,
+        source_range: Range<usize>,
+        state_id: gpui::EntityId,
+        remaining: u32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            let _ = view.update(cx, |this, cx| {
+                if this.doc_text_state.entity_id() != state_id {
+                    return;
+                }
+                if !this.try_reveal_heading_source(&source_range, cx) && remaining > 0 {
+                    this.schedule_heading_reveal_retry(
+                        source_range.clone(),
+                        state_id,
+                        remaining - 1,
+                        window,
+                        cx,
+                    );
+                }
+            });
+        });
     }
 
     fn project_folder_for(&self, path: &str) -> String {
@@ -3352,6 +3441,7 @@ impl RepoticsApp {
         }
         self.prune_recent_documents();
         if was_active {
+            self.clear_doc_selection(cx);
             self.active_closable_tab = None;
             self.page = if self.has_reader_documents() {
                 AppPage::Documentation
@@ -3395,6 +3485,7 @@ impl RepoticsApp {
         if self.doc_toc_open {
             self.close_doc_toc_popup(window, cx);
         }
+        self.clear_doc_selection(cx);
         match &target {
             VisitedDocument::Workspace { workspace, key, .. } => {
                 let path = project_index::key_path(&project, workspace);
@@ -3542,6 +3633,7 @@ impl RepoticsApp {
             if self.doc_toc_open {
                 self.close_doc_toc_popup(window, cx);
             }
+            self.clear_doc_selection(cx);
             self.active_closable_tab = None;
             if let Some(selected) = self.selected_document_for_tab(target) {
                 self.apply_selected_document(selected, cx);
@@ -4166,36 +4258,8 @@ impl RepoticsApp {
                     self.show_workspace_adr(decision_key, cx);
                     return;
                 }
-                if let Some(anchor) = self.heading_anchor_for_fragment(fragment) {
-                    // The Markdown renderer scrolls headings through TableOfContents only.
-                    // Drive a one-entry proxy at the pointer once it has been laid out.
-                    let pointer = window.mouse_position();
-                    let position = point(
-                        (pointer.x - px(6.0)).max(px(0.0)),
-                        (pointer.y - px(6.0)).max(px(0.0)),
-                    );
-                    self.pending_toc_scroll = Some((anchor, position));
-                    cx.notify();
-                    let view = cx.entity().downgrade();
-                    let origin = position;
-                    window.on_next_frame(move |window, _| {
-                        window.on_next_frame(move |window, cx| {
-                            window.dispatch_event(
-                                PlatformInput::MouseDown(MouseDownEvent {
-                                    button: MouseButton::Left,
-                                    position: point(origin.x + px(6.0), origin.y + px(6.0)),
-                                    modifiers: Modifiers::default(),
-                                    click_count: 1,
-                                    first_mouse: false,
-                                }),
-                                cx,
-                            );
-                            let _ = view.update(cx, |this, cx| {
-                                this.pending_toc_scroll = None;
-                                cx.notify();
-                            });
-                        });
-                    });
+                if let Some(source_range) = self.heading_range_for_fragment(fragment) {
+                    self.reveal_heading_source(source_range, window, cx);
                 }
             }
             return;
@@ -4290,11 +4354,51 @@ impl RepoticsApp {
         }
     }
 
-    fn heading_anchor_for_fragment(&self, fragment: &str) -> Option<SharedString> {
+    fn heading_range_for_fragment(&self, fragment: &str) -> Option<Range<usize>> {
         let body = self.current_document_body()?;
         let body = document::renderable_markdown(body);
-        let outline = ely_gpui_component::documents::outline(&body);
-        heading_anchor_for_fragment(&outline, fragment)
+        let headings = document_view::headings(&body);
+        document_view::heading_source_for_fragment(&headings, fragment)
+    }
+
+    fn toc_list(
+        &self,
+        id: &'static str,
+        headings: &[document_view::DocHeading],
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let mut list = div().id(id).flex().flex_col().w_full();
+        for (index, heading) in headings.iter().enumerate() {
+            let source = heading.source.clone();
+            let hover = colors.hover;
+            let fg = colors.fg;
+            let row = div()
+                .id(gpui::ElementId::Name(SharedString::from(format!(
+                    "{id}-{index}"
+                ))))
+                .w_full()
+                .flex()
+                .items_start()
+                .py(px(4.0))
+                .pl(px(8.0 + heading.depth as f32 * 12.0))
+                .pr(px(8.0))
+                .rounded(theme.radius(Radius::Sm))
+                .text_size(theme.text_size(TextSize::Sm))
+                .text_color(colors.fg_muted)
+                .cursor_pointer()
+                .hover(move |style| style.bg(hover).text_color(fg))
+                .child(heading.label.clone())
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, window, cx| {
+                        this.reveal_heading_source(source.clone(), window, cx);
+                    }),
+                );
+            list = list.child(row);
+        }
+        list.into_any_element()
     }
 
     fn find_decision(&self, number: &str) -> Option<&Decision> {
@@ -5064,30 +5168,16 @@ impl RepoticsApp {
         selected_document: &SelectedDocument,
         open_in_tab: bool,
     ) -> Option<(AnyElement, Option<AnyElement>)> {
-        let theme = cx.theme();
-        let colors = theme.colors.clone();
         let project_dir = self
             .project_dir
             .as_deref()
             .unwrap_or_else(|| Path::new("."));
-        let (
-            label,
-            title,
-            body,
-            base,
-            source_file,
-            render_key,
-            adr_number,
-            status,
-            date,
-            toc_allowed,
-        ): (
+        let (label, title, body, base, source_file, adr_number, status, date, toc_allowed): (
             String,
             String,
             String,
             Arc<Path>,
             Option<PathBuf>,
-            String,
             Option<String>,
             Option<String>,
             Option<String>,
@@ -5117,7 +5207,6 @@ impl RepoticsApp {
                     section.content.clone(),
                     base,
                     Some(workspace.path.clone()),
-                    format!("workspace-section-{}", section.key),
                     None,
                     nonempty_text(section.status.as_deref()),
                     nonempty_text(section.date.as_deref()),
@@ -5143,7 +5232,6 @@ impl RepoticsApp {
                     decision.content.clone(),
                     base,
                     Some(workspace.path.clone()),
-                    format!("workspace-adr-{}", decision.key),
                     (!decision.number.trim().is_empty()).then(|| decision.number.clone()),
                     Some(if decision.status.trim().is_empty() {
                         "Draft".to_string()
@@ -5207,7 +5295,6 @@ impl RepoticsApp {
                         parsed.body,
                         base,
                         Some(file_path),
-                        format!("project-{}", file.path),
                         number,
                         nonempty_text(parsed.front_matter.status.as_deref()),
                         nonempty_text(parsed.front_matter.date.as_deref()),
@@ -5220,7 +5307,6 @@ impl RepoticsApp {
                         parsed.body,
                         base,
                         Some(file_path),
-                        format!("project-{}", file.path),
                         None,
                         nonempty_text(parsed.front_matter.status.as_deref()),
                         nonempty_text(parsed.front_matter.date.as_deref()),
@@ -5230,128 +5316,167 @@ impl RepoticsApp {
             }
         };
 
-        let mut badges: Vec<AnyElement> = Vec::new();
-        if let Some(chip) = nonempty_text(Some(label.as_str())) {
-            badges.push(Badge::new(chip).tone(Tone::Neutral).into_any_element());
-        }
-        if let Some(number) = nonempty_text(adr_number.as_deref()) {
-            badges.push(
-                Badge::new(format!("ADR {}", decision_number(&number)))
-                    .tone(Tone::Neutral)
-                    .into_any_element(),
-            );
-        }
-        if let Some(status) = nonempty_text(status.as_deref()) {
-            badges.push(
-                Badge::new(status.clone())
-                    .tone(status_tone(&status))
-                    .dot()
-                    .into_any_element(),
-            );
-        }
-        if let Some(date) = nonempty_text(date.as_deref()) {
-            let date = date_only(&date);
-            if !date.is_empty() {
+        let body = document::renderable_markdown(body);
+        let headings = document_view::headings(&body);
+        let toc_available = toc_allowed && !headings.is_empty();
+        let wide = window.viewport_size().width >= px(DOCS_RAIL_BREAKPOINT);
+        let narrow = !wide;
+        let source_for_link = source_file.clone();
+
+        let (colors, text_view_style, base_text_size, small_text_size, floating_shadow, header) = {
+            let theme = cx.theme();
+            let colors = theme.colors.clone();
+            let mut badges: Vec<AnyElement> = Vec::new();
+            if let Some(chip) = nonempty_text(Some(label.as_str())) {
+                badges.push(Badge::new(chip).tone(Tone::Neutral).into_any_element());
+            }
+            if let Some(number) = nonempty_text(adr_number.as_deref()) {
                 badges.push(
-                    div()
-                        .text_size(theme.text_size(TextSize::Sm))
-                        .text_color(colors.fg_subtle)
-                        .child(date)
+                    Badge::new(format!("ADR {}", decision_number(&number)))
+                        .tone(Tone::Neutral)
                         .into_any_element(),
                 );
             }
-        }
-        let badge_row = (!badges.is_empty()).then(|| {
-            div()
+            if let Some(status) = nonempty_text(status.as_deref()) {
+                badges.push(
+                    Badge::new(status.clone())
+                        .tone(status_tone(&status))
+                        .dot()
+                        .into_any_element(),
+                );
+            }
+            if let Some(date) = nonempty_text(date.as_deref()) {
+                let date = date_only(&date);
+                if !date.is_empty() {
+                    badges.push(
+                        div()
+                            .text_size(theme.text_size(TextSize::Sm))
+                            .text_color(colors.fg_subtle)
+                            .child(date)
+                            .into_any_element(),
+                    );
+                }
+            }
+            let badge_row = (!badges.is_empty()).then(|| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(badges)
+                    .into_any_element()
+            });
+            let text_view_style = document_view::text_view_style(theme);
+            let base_text_size = theme.text_size(TextSize::Base);
+            let small_text_size = theme.text_size(TextSize::Sm);
+            let floating_shadow = theme.elevation(Elevation::Floating);
+            let title_block = div()
                 .flex()
+                .flex_col()
+                .gap_1()
+                .min_w_0()
+                .when_some(badge_row, |block, badges| block.child(badges))
+                .child(
+                    div()
+                        .text_size(theme.text_size(TextSize::Xxl))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.fg)
+                        .child(title),
+                );
+            let selected_for_button = selected_document.clone();
+            let controls = div()
+                .flex()
+                .flex_none()
                 .items_center()
                 .gap_2()
-                .children(badges)
-                .into_any_element()
-        });
+                .when_some(source_file, |controls, path| {
+                    controls.child(
+                        IconButton::new("doc-open-with-editor", IconName::Pencil)
+                            .variant(ButtonVariant::Ghost)
+                            .size(ControlSize::Sm)
+                            .tooltip("Open with editor")
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.open_file_with_editor(path.clone(), cx);
+                            })),
+                    )
+                })
+                .when(open_in_tab, |controls| {
+                    controls.child(
+                        IconButton::new("doc-open-in-tab", IconName::ExternalLink)
+                            .variant(ButtonVariant::Ghost)
+                            .size(ControlSize::Sm)
+                            .tooltip("Open in tab")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_document_in_closable_tab(
+                                    selected_for_button.clone(),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    )
+                })
+                .when(narrow && toc_available, |controls| {
+                    controls.child(
+                        IconButton::new("doc-toc-toggle", IconName::List)
+                            .variant(ButtonVariant::Ghost)
+                            .size(ControlSize::Sm)
+                            .tooltip("On this page")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_doc_toc_popup(window, cx);
+                            })),
+                    )
+                });
+            let header = div()
+                .flex_none()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap_4()
+                .px(px(32.0))
+                .pt(px(16.0))
+                .pb(px(12.0))
+                .border_b_1()
+                .border_color(colors.border)
+                .child(title_block)
+                .child(controls);
+            (
+                colors,
+                text_view_style,
+                base_text_size,
+                small_text_size,
+                floating_shadow,
+                header,
+            )
+        };
 
-        let body = document::renderable_markdown(body);
-        let outline = ely_gpui_component::documents::outline(&body);
-        let toc_available = toc_allowed && !outline.is_empty();
-        let wide = window.viewport_size().width >= px(DOCS_RAIL_BREAKPOINT);
-        let narrow = !wide;
-
-        let source_for_link = source_file.clone();
-        let content = MarkdownRenderer::new(format!("doc-markdown-{render_key}"), body)
-            .base(base)
-            .sections(&self.doc_sections)
-            .on_link(cx.listener(move |this, url, window, cx| {
-                this.open_markdown_link(url, source_for_link.clone(), window, cx);
-            }));
-        let title_block = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .min_w_0()
-            .when_some(badge_row, |block, badges| block.child(badges))
-            .child(
-                div()
-                    .text_size(theme.text_size(TextSize::Xxl))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(colors.fg)
-                    .child(title),
-            );
-        let selected_for_button = selected_document.clone();
-        let controls = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .when_some(source_file, |controls, path| {
-                controls.child(
-                    IconButton::new("doc-open-with-editor", IconName::Pencil)
-                        .variant(ButtonVariant::Ghost)
-                        .size(ControlSize::Sm)
-                        .tooltip("Open with editor")
-                        .on_click(cx.listener(move |this, _, _window, cx| {
-                            this.open_file_with_editor(path.clone(), cx);
-                        })),
-                )
+        self.doc_text_state
+            .update(cx, |state, cx| state.set_text(&body, cx));
+        let popup_toc = (narrow && self.doc_toc_open && toc_available)
+            .then(|| self.toc_list("doc-toc-popup", &headings, cx));
+        let rail_toc =
+            (wide && toc_available).then(|| self.toc_list("doc-toc-rail", &headings, cx));
+        let link_app = cx.entity().downgrade();
+        let image_base = base.clone();
+        let reveal_scroll = self.doc_scroll.clone();
+        let content = TextView::new(&self.doc_text_state)
+            .w_full()
+            .text_size(base_text_size)
+            .line_height(base_text_size * 1.6)
+            .style(text_view_style)
+            .selectable(true)
+            .selection_format(SelectionFormat::Plain)
+            .scrollable(false)
+            .markdown_extensions(self.doc_markdown_extensions.clone())
+            .shared_code_block_highlighter(self.doc_code_highlighter.clone())
+            .image_source(move |uri| document_view::image_source(uri, &image_base))
+            .on_link_click(move |url, _event, window, cx| {
+                let source = source_for_link.clone();
+                let _ = link_app.update(cx, |this, cx| {
+                    this.open_markdown_link(url.as_ref(), source, window, cx);
+                });
             })
-            .when(open_in_tab, |controls| {
-                controls.child(
-                    IconButton::new("doc-open-in-tab", IconName::ExternalLink)
-                        .variant(ButtonVariant::Ghost)
-                        .size(ControlSize::Sm)
-                        .tooltip("Open in tab")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_document_in_closable_tab(
-                                selected_for_button.clone(),
-                                window,
-                                cx,
-                            );
-                        })),
-                )
-            })
-            .when(narrow && toc_available, |controls| {
-                controls.child(
-                    IconButton::new("doc-toc-toggle", IconName::List)
-                        .variant(ButtonVariant::Ghost)
-                        .size(ControlSize::Sm)
-                        .tooltip("On this page")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_doc_toc_popup(window, cx);
-                        })),
-                )
+            .on_reveal(move |line, _window, _cx| {
+                document_view::reveal_in_scroll(&reveal_scroll, line);
             });
-        let header = div()
-            .flex_none()
-            .flex()
-            .items_start()
-            .justify_between()
-            .gap_4()
-            .px(px(32.0))
-            .pt(px(16.0))
-            .pb(px(12.0))
-            .border_b_1()
-            .border_color(colors.border)
-            .child(title_block)
-            .child(controls);
 
         let scroll = ScrollArea::new("docs-scroll")
             .vertical()
@@ -5371,7 +5496,7 @@ impl RepoticsApp {
         let body_area = if narrow && self.doc_toc_open && toc_available {
             let close_scrim = cx.entity().downgrade();
             let close_heading = cx.entity().downgrade();
-            let popup_toc = build_toc("doc-toc-popup", &self.doc_sections, &outline);
+            let popup_toc = popup_toc.expect("popup TOC built above");
             body_area
                 .child(
                     div()
@@ -5399,7 +5524,7 @@ impl RepoticsApp {
                         .bg(colors.overlay)
                         .border_l_1()
                         .border_color(colors.border)
-                        .shadow(theme.elevation(Elevation::Floating))
+                        .shadow(floating_shadow)
                         .occlude()
                         .track_focus(&self.doc_toc_focus)
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -5419,7 +5544,7 @@ impl RepoticsApp {
                                 .px(px(16.0))
                                 .border_b_1()
                                 .border_color(colors.border)
-                                .text_size(theme.text_size(TextSize::Sm))
+                                .text_size(small_text_size)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child("On this page"),
                         )
@@ -5451,11 +5576,12 @@ impl RepoticsApp {
             .flex()
             .flex_col()
             .bg(colors.bg)
+            .on_key_down(cx.listener(Self::clear_selection_on_escape))
             .child(header)
             .child(body_area);
 
         let right_rail = (wide && toc_available).then(|| {
-            let toc = build_toc("doc-toc-rail", &self.doc_sections, &outline);
+            let toc = rail_toc.expect("rail TOC built above");
             div()
                 .w(px(240.0))
                 .flex_none()
@@ -5473,7 +5599,7 @@ impl RepoticsApp {
                         .px(px(16.0))
                         .border_b_1()
                         .border_color(colors.border)
-                        .text_size(theme.text_size(TextSize::Sm))
+                        .text_size(small_text_size)
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("On this page"),
                 )
@@ -6875,75 +7001,6 @@ fn choose_initial_page(
     }
 }
 
-fn build_toc(
-    id: &'static str,
-    sections: &Entity<Sections>,
-    outline: &[(SharedString, SharedString, usize)],
-) -> TableOfContents {
-    let mut toc = TableOfContents::new(id, sections);
-    for (anchor, label, depth) in outline {
-        toc = toc.entry(anchor.clone(), label.clone(), *depth);
-    }
-    toc
-}
-
-fn heading_anchor_for_fragment(
-    outline: &[(SharedString, SharedString, usize)],
-    fragment: &str,
-) -> Option<SharedString> {
-    if let Some(ordinal) = fragment
-        .strip_prefix("heading-")
-        .and_then(|value| value.parse::<usize>().ok())
-        && let Some((anchor, ..)) = outline.get(ordinal)
-    {
-        return Some(anchor.clone());
-    }
-    let mut seen: Vec<(String, usize)> = Vec::new();
-    for (anchor, label, _) in outline {
-        let slug = heading_slug(label);
-        let count = match seen.iter_mut().find(|(value, _)| *value == slug) {
-            Some((_, count)) => {
-                let seen = *count;
-                *count += 1;
-                seen
-            }
-            None => {
-                seen.push((slug.clone(), 1));
-                0
-            }
-        };
-        let candidate = if count == 0 {
-            slug
-        } else {
-            format!("{slug}-{count}")
-        };
-        if candidate == fragment {
-            return Some(anchor.clone());
-        }
-    }
-    None
-}
-
-fn heading_slug(label: &str) -> String {
-    let mut slug = String::new();
-    let mut last_dash = false;
-    for character in label.trim().chars().flat_map(char::to_lowercase) {
-        if character.is_alphanumeric() || character == '_' {
-            slug.push(character);
-            last_dash = false;
-        } else if character == '-' || character.is_whitespace() {
-            if !slug.is_empty() && !last_dash {
-                slug.push('-');
-                last_dash = true;
-            }
-        }
-    }
-    while slug.ends_with('-') {
-        slug.pop();
-    }
-    slug
-}
-
 fn quick_open_item_parts(item: &QuickOpenItem) -> (String, String, String, Tone) {
     match item {
         QuickOpenItem::File(file) => {
@@ -7170,6 +7227,7 @@ impl RepoticsApp {
             .on_action(cx.listener(Self::previous_tab_action))
             .on_action(cx.listener(Self::quit_action))
             .on_action(cx.listener(Self::show_about_action))
+            .child(TextSelectionLayer)
             .child(self.menu_bar(window, cx))
             .child(div().flex_1().min_h_0().child(content))
             .when(self.palette_open, |frame| {
@@ -7184,18 +7242,6 @@ impl RepoticsApp {
             .when(self.about_open, |frame| {
                 frame.child(self.about_dialog_overlay(cx))
             })
-            .when_some(
-                self.pending_toc_scroll.clone(),
-                |frame, (anchor, position)| {
-                    let toc = TableOfContents::new("doc-toc-proxy", &self.doc_sections)
-                        .entry(anchor, "x", 0);
-                    frame.child(
-                        anchored()
-                            .position(position)
-                            .child(div().w(px(200.0)).opacity(0.001).child(toc)),
-                    )
-                },
-            )
             .child(ToastViewport::new("toasts", &self.toaster))
             .into_any_element()
     }
@@ -7366,24 +7412,39 @@ mod tests {
 
     #[test]
     fn heading_fragments_match_slugs_and_duplicates() {
-        let outline: Vec<(SharedString, SharedString, usize)> = vec![
-            ("heading-0".into(), "Second section".into(), 1),
-            ("heading-1".into(), "Second section".into(), 1),
-            ("heading-2".into(), "API & Data".into(), 1),
+        let headings = vec![
+            document_view::DocHeading {
+                label: "Second section".into(),
+                depth: 1,
+                source: 10..25,
+            },
+            document_view::DocHeading {
+                label: "Second section".into(),
+                depth: 1,
+                source: 30..45,
+            },
+            document_view::DocHeading {
+                label: "API & Data".into(),
+                depth: 1,
+                source: 50..60,
+            },
         ];
         assert_eq!(
-            heading_anchor_for_fragment(&outline, "second-section"),
-            Some(SharedString::from("heading-0"))
+            document_view::heading_source_for_fragment(&headings, "second-section"),
+            Some(10..25)
         );
         assert_eq!(
-            heading_anchor_for_fragment(&outline, "second-section-1"),
-            Some(SharedString::from("heading-1"))
+            document_view::heading_source_for_fragment(&headings, "second-section-1"),
+            Some(30..45)
         );
         assert_eq!(
-            heading_anchor_for_fragment(&outline, "api-data"),
-            Some(SharedString::from("heading-2"))
+            document_view::heading_source_for_fragment(&headings, "api-data"),
+            Some(50..60)
         );
-        assert_eq!(heading_anchor_for_fragment(&outline, "missing"), None);
+        assert_eq!(
+            document_view::heading_source_for_fragment(&headings, "missing"),
+            None
+        );
     }
 
     #[test]

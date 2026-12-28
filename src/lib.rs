@@ -5,6 +5,7 @@ mod command;
 pub mod config;
 pub mod diagram;
 mod document;
+mod document_view;
 pub mod layout;
 mod menu;
 pub mod model;

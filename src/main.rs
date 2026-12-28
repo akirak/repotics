@@ -71,6 +71,7 @@ fn main() -> Result<()> {
             cx.quit();
             return;
         }
+        gpui_kit::init(cx);
         bind_keys(cx);
         Theme::set_mode_now(if dark { Mode::Dark } else { Mode::Light }, cx);
         let options = window_options(cx);
