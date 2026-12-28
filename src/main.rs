@@ -54,6 +54,7 @@ fn main() -> Result<()> {
         }
     };
     let dark = settings.effective_theme(parsed.theme).is_dark();
+    let editor = settings.effective_editor(env::var("EDITOR").ok().as_deref());
     let startup = StartupOptions {
         project: parsed.project,
         workspace: parsed.workspace,
@@ -61,6 +62,7 @@ fn main() -> Result<()> {
         view: parsed.view,
         edit: parsed.edit,
         dark,
+        editor,
     };
 
     application().with_assets(Assets).run(move |cx| {

@@ -73,6 +73,7 @@ pub(crate) fn menus(platform: MenuPlatform) -> Vec<AppMenu> {
     let mut file_items = vec![
         MenuEntry::Command(ApplicationCommand::OpenDirectory),
         MenuEntry::Command(ApplicationCommand::QuickOpen),
+        MenuEntry::Command(ApplicationCommand::OpenWorkspaceFileWithEditor),
         MenuEntry::Recent,
         MenuEntry::Separator,
         MenuEntry::Command(ApplicationCommand::SaveLayout),
@@ -90,6 +91,8 @@ pub(crate) fn menus(platform: MenuPlatform) -> Vec<AppMenu> {
     menus.push(AppMenu {
         title: "Edit",
         items: vec![
+            MenuEntry::Command(ApplicationCommand::OpenWithEditor),
+            MenuEntry::Separator,
             MenuEntry::Command(ApplicationCommand::Undo),
             MenuEntry::Command(ApplicationCommand::Redo),
             MenuEntry::Separator,
@@ -174,6 +177,24 @@ mod tests {
                     "{command:?} on {platform:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn open_with_editor_lives_in_the_edit_menu() {
+        for platform in [MenuPlatform::Linux, MenuPlatform::MacOs] {
+            let menus = menus(platform);
+            let edit = menus.iter().find(|menu| menu.title == "Edit").unwrap();
+            let file = menus.iter().find(|menu| menu.title == "File").unwrap();
+            assert!(
+                edit.items
+                    .contains(&MenuEntry::Command(ApplicationCommand::OpenWithEditor))
+            );
+            assert!(
+                !file
+                    .items
+                    .contains(&MenuEntry::Command(ApplicationCommand::OpenWithEditor))
+            );
         }
     }
 

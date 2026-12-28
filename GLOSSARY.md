@@ -20,8 +20,12 @@ _Avoid_: project cache, cache database
 A file holding one **Workspace**, either a `workspace.json` JSON file or a Structurizr DSL file (`*.dsl`).
 
 **User settings**:
-The per-user choices Repotics reads at startup from a TOML file under XDG config home, such as the page theme. Every **Project** shares them.
+The per-user choices Repotics reads at startup from a TOML file under XDG config home, such as the page theme and **External editor**. Every **Project** shares them.
 _Avoid_: preferences, user configuration (a **Workspace** carries its own `configuration` object)
+
+**External editor**:
+A separate application that edits the file holding a **Project document** or **Workspace file**. Repotics launches it with the configured editor command and neither edits nor reloads the file itself.
+_Avoid_: editor (alone, ambiguous with **Edit mode**), layout editor
 
 **Application command**:
 A user-invokable operation in Repotics's command catalog, offered under one stable title, with an optional **Shortcut** and rules for when the operation is available. Every Application command has a place in the **Menu bar** and the **Command palette**: the Menu bar shows it disabled when unavailable, and the palette lists it when available. Operations that are neither Application commands nor **Palette command**s, such as *Quit*, *About* and opening the **Command palette**, never appear in the Command palette.
@@ -80,7 +84,7 @@ A **Header** tab that displays one document — a documentation section, **Proje
 _Avoid_: document tab, pinned tab, closable document tab
 
 **Document header**:
-The title area above a rendered document in the Documentation page and in a **Closable tab**: a chip for a documentation section (`workspace:` followed by its **Workspace file** basename), a workspace ADR (its documentation scope) or a **Project ADR**; metadata badges; the document title; and the document controls on the right, including the *Open in tab* icon button in Documentation. A **Project document** shows no chip.
+The title area above a rendered document in the Documentation page and in a **Closable tab**: a chip for a documentation section (`workspace:` followed by its **Workspace file** basename), a workspace ADR (its documentation scope) or a **Project ADR**; metadata badges; the document title; and the document controls on the right, including the *Open with editor* icon button on both surfaces and the *Open in tab* icon button in Documentation. A **Project document** shows no chip.
 _Avoid_: doc header, document title bar, document type label
 
 **Sticky entry**:
@@ -88,7 +92,7 @@ A **Recently visited** row for a document that is in a **Closable tab**. It is r
 _Avoid_: pinned entry, pinned history entry
 
 **File menu**:
-The **Menu bar**'s menu for project commands: *Open directory*, **Quick open**, the **Recent menu**, *Save layout*, *Discard changes* and, on Linux, *Quit*. On macOS *Quit* sits in the **Application menu**.
+The **Menu bar**'s menu for project commands: *Open directory*, **Quick open**, *Open workspace file with editor*, the **Recent menu**, *Save layout*, *Discard changes* and, on Linux, *Quit*. On macOS *Quit* sits in the **Application menu**.
 
 **Recent menu**:
 The **File menu**'s submenu that lists **Recent project**s and **Recent workspace file**s in separate sections, projects first.
@@ -103,7 +107,7 @@ A **Workspace file** the author loaded before, paired with the **Project** direc
 _Avoid_: recent workspace (that is the model), recent file
 
 **Edit menu**:
-The **Menu bar**'s menu for layout editing: *Undo*, *Redo*, *Edit layout*, *Done editing*, *Calculate layout*, the *Align* submenu and the *Distribute* submenu.
+The **Menu bar**'s menu for file and layout editing: *Open with editor*, *Undo*, *Redo*, *Edit layout*, *Done editing*, *Calculate layout*, the *Align* submenu and the *Distribute* submenu.
 
 **View menu**:
 The **Menu bar**'s menu for reader pages and tools: *Dashboard*, *C4*, *Documentation*, *Workspace ADRs*, *Toggle theme* and *Command palette*.

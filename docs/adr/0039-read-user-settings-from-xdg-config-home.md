@@ -4,7 +4,9 @@ Date: 2026-12-24
 
 ## Status
 
-Accepted
+Amended
+
+Amended by [53. Open files with an external editor](0053-open-files-with-an-external-editor.md): **User settings** add an `editor` key.
 
 ## Context
 

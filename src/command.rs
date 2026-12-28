@@ -8,6 +8,11 @@ pub(crate) const OPEN_DIRECTORY_SHORTCUT: &str = "cmd-o";
 pub(crate) const OPEN_DIRECTORY_SHORTCUT: &str = "ctrl-o";
 
 #[cfg(target_os = "macos")]
+pub(crate) const OPEN_WITH_EDITOR_SHORTCUT: &str = "cmd-e";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const OPEN_WITH_EDITOR_SHORTCUT: &str = "ctrl-e";
+
+#[cfg(target_os = "macos")]
 pub(crate) const COMMAND_PALETTE_SHORTCUT: &str = "cmd-shift-p";
 #[cfg(not(target_os = "macos"))]
 pub(crate) const COMMAND_PALETTE_SHORTCUT: &str = "ctrl-shift-p";
@@ -56,6 +61,8 @@ pub(crate) enum ApplicationCommand {
     DoneEditing,
     EditLayout,
     OpenDirectory,
+    OpenWithEditor,
+    OpenWorkspaceFileWithEditor,
     QuickOpen,
     Redo,
     SaveLayout,
@@ -66,7 +73,7 @@ pub(crate) enum ApplicationCommand {
 
 impl ApplicationCommand {
     /// Every application command in title order.
-    pub(crate) const ALL: [Self; 22] = [
+    pub(crate) const ALL: [Self; 24] = [
         Self::AlignBottom,
         Self::AlignHorizontalCenters,
         Self::AlignLeft,
@@ -83,6 +90,8 @@ impl ApplicationCommand {
         Self::DoneEditing,
         Self::EditLayout,
         Self::OpenDirectory,
+        Self::OpenWithEditor,
+        Self::OpenWorkspaceFileWithEditor,
         Self::QuickOpen,
         Self::Redo,
         Self::SaveLayout,
@@ -109,6 +118,8 @@ impl ApplicationCommand {
             Self::DoneEditing => "Done editing",
             Self::EditLayout => "Edit layout",
             Self::OpenDirectory => "Open directory",
+            Self::OpenWithEditor => "Open with editor",
+            Self::OpenWorkspaceFileWithEditor => "Open workspace file with editor",
             Self::QuickOpen => "Quick open",
             Self::Redo => "Redo",
             Self::SaveLayout => "Save layout",
@@ -121,6 +132,7 @@ impl ApplicationCommand {
     pub(crate) fn shortcut(self) -> Option<&'static str> {
         match self {
             Self::OpenDirectory => Some(OPEN_DIRECTORY_SHORTCUT),
+            Self::OpenWithEditor => Some(OPEN_WITH_EDITOR_SHORTCUT),
             Self::QuickOpen => Some(QUICK_OPEN_SHORTCUT),
             _ => None,
         }
@@ -242,7 +254,7 @@ mod tests {
     #[test]
     fn filtering_is_case_insensitive_fuzzy_and_title_only() {
         assert_eq!(
-            filter_commands(ApplicationCommand::ALL, "open dir"),
+            filter_commands(ApplicationCommand::ALL, "open directory"),
             vec![ApplicationCommand::OpenDirectory]
         );
         assert_eq!(
@@ -298,7 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn open_directory_and_quick_open_have_shortcuts() {
+    fn application_commands_with_shortcuts_are_listed_in_catalog_order() {
         let with_shortcuts: Vec<_> = ApplicationCommand::ALL
             .into_iter()
             .filter(|command| command.shortcut().is_some())
@@ -307,8 +319,15 @@ mod tests {
             with_shortcuts,
             vec![
                 ApplicationCommand::OpenDirectory,
+                ApplicationCommand::OpenWithEditor,
                 ApplicationCommand::QuickOpen
             ]
         );
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn open_with_editor_uses_ctrl_e() {
+        assert_eq!(OPEN_WITH_EDITOR_SHORTCUT, "ctrl-e");
     }
 }

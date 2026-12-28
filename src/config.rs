@@ -32,6 +32,7 @@ impl ThemeMode {
 #[serde(default, deny_unknown_fields)]
 pub struct UserSettings {
     pub theme: Option<ThemeMode>,
+    pub editor: Option<String>,
 }
 
 impl UserSettings {
@@ -39,6 +40,17 @@ impl UserSettings {
     pub fn effective_theme(&self, command_line: Option<ThemeMode>) -> ThemeMode {
         command_line.or(self.theme).unwrap_or_default()
     }
+
+    /// Resolves the editor command from the file, then the environment, then none.
+    pub fn effective_editor(&self, environment: Option<&str>) -> Option<String> {
+        nonempty(self.editor.as_deref())
+            .or_else(|| nonempty(environment))
+            .map(str::to_owned)
+    }
+}
+
+fn nonempty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
 }
 
 /// Loads the user settings from the XDG config home.
@@ -125,6 +137,13 @@ mod tests {
             parse("theme = \"dark\"\n").unwrap().theme,
             Some(ThemeMode::Dark)
         );
+        assert_eq!(
+            parse("editor = \"emacsclient -c\"\n")
+                .unwrap()
+                .editor
+                .as_deref(),
+            Some("emacsclient -c")
+        );
         assert!(parse("theme = \"blue\"\n").is_err());
         assert!(parse("them = \"dark\"\n").is_err());
     }
@@ -133,6 +152,7 @@ mod tests {
     fn effective_theme_prefers_command_line_then_file_then_light() {
         let file = UserSettings {
             theme: Some(ThemeMode::Dark),
+            ..Default::default()
         };
         assert_eq!(
             file.effective_theme(Some(ThemeMode::Light)),
@@ -142,6 +162,32 @@ mod tests {
         assert_eq!(
             UserSettings::default().effective_theme(None),
             ThemeMode::Light
+        );
+    }
+
+    #[test]
+    fn effective_editor_prefers_file_then_environment_then_none() {
+        let file = UserSettings {
+            editor: Some("code --wait".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            file.effective_editor(Some("emacsclient -c")),
+            Some("code --wait".to_string())
+        );
+        assert_eq!(
+            UserSettings::default().effective_editor(Some("emacsclient -c")),
+            Some("emacsclient -c".to_string())
+        );
+        assert_eq!(UserSettings::default().effective_editor(None), None);
+
+        let blank = UserSettings {
+            editor: Some("  ".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            blank.effective_editor(Some("emacsclient")),
+            Some("emacsclient".to_string())
         );
     }
 
@@ -159,8 +205,10 @@ mod tests {
 
         assert_eq!(load_from_path(&path).unwrap(), UserSettings::default());
 
-        fs::write(&path, "theme = \"dark\"\n").unwrap();
-        assert_eq!(load_from_path(&path).unwrap().theme, Some(ThemeMode::Dark));
+        fs::write(&path, "theme = \"dark\"\neditor = \"emacsclient\"\n").unwrap();
+        let loaded = load_from_path(&path).unwrap();
+        assert_eq!(loaded.theme, Some(ThemeMode::Dark));
+        assert_eq!(loaded.editor.as_deref(), Some("emacsclient"));
 
         fs::write(&path, "theme = \"blue\"\n").unwrap();
         assert!(load_from_path(&path).is_err());

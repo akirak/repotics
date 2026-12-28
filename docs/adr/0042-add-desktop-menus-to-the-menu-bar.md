@@ -11,6 +11,8 @@ Amended by [45. Rename the Diagrams tab to C4 and group views by type](0045-rena
 Amended by [46. Rename Decisions to ADRs and prefer workspace ADRs](0046-rename-decisions-to-adrs-and-prefer-workspace-adrs.md): the View menu holds *ADRs* in place of *Decisions*.
 Amended by [49. Browse workspace and Project ADRs inside Documentation](0049-browse-workspace-and-project-adrs-inside-documentation.md): the View menu drops *ADRs* and adds *Workspace ADRs* after *Documentation*.
 
+Amended by [53. Open files with an external editor](0053-open-files-with-an-external-editor.md): the Edit menu adds *Open with editor* first and binds it to `ctrl-e` on Linux and `cmd-e` on macOS; the File menu adds *Open workspace file with editor* after *Quick open* and before *Recent*.
+
 Amends [36. Open a project before a workspace](0036-open-a-project-before-a-workspace.md): Quit and the window close button refuse while edit mode has unsaved layout changes.
 
 Amends [38. Use a menu bar with a File menu](0038-use-a-menu-bar-with-a-file-menu.md): the Menu bar holds more menus, with platform-specific definitions, and Quit and About are menu-only operations.

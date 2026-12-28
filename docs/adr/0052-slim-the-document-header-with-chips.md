@@ -4,7 +4,9 @@ Date: 2026-12-28
 
 ## Status
 
-Accepted
+Amended
+
+Amended by [53. Open files with an external editor](0053-open-files-with-an-external-editor.md): the document header adds an *Open with editor* icon button on both Documentation and Closable tabs.
 
 Amends [49. Browse workspace and Project ADRs inside Documentation](0049-browse-workspace-and-project-adrs-inside-documentation.md): the document header replaces its label row with chips for workspace documentation sections, workspace ADRs and Project ADRs, and drops the Project document caption.
 

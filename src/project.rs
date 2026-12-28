@@ -6,7 +6,7 @@ use std::{
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -185,6 +185,45 @@ fn export_dsl_to_json(dsl: &Path, cli: Option<OsString>) -> Result<String> {
     let exported = output_dir.join("workspace.json");
     fs::read_to_string(&exported)
         .with_context(|| format!("Reading exported workspace from {}", exported.display()))
+}
+
+/// Starts an external editor on `path`, appending the canonical path as its final argument.
+pub(crate) fn spawn_editor(editor: &str, path: &Path) -> Result<Child> {
+    let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut command = editor_command(editor);
+    command.arg(&path);
+    if let Some(parent) = path.parent() {
+        command.current_dir(parent);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("Starting editor `{editor}` for {}", path.display()))
+}
+
+fn editor_command(editor: &str) -> Command {
+    #[cfg(unix)]
+    {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(format!("{editor} \"$@\""))
+            .arg("repotics-editor");
+        command
+    }
+    #[cfg(not(unix))]
+    {
+        let mut parts = editor.split_whitespace().map(OsString::from);
+        if let Some(program) = parts.next() {
+            let mut command = Command::new(program);
+            command.args(parts);
+            command
+        } else {
+            Command::new(editor)
+        }
+    }
 }
 
 fn structurizr_command(cli: Option<OsString>) -> Command {
@@ -1847,6 +1886,43 @@ mod tests {
 
         let reloaded = RecentDocuments::load_from(Some(store));
         assert_eq!(reloaded.entries(&project).len(), VISITED_LIMIT + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launches_editor_with_quoted_command_path_and_parent_cwd() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = TempDir::new("repotics-editor").unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let docs = root.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let file = docs.join("guide one.md");
+        write(&file, "# Guide\n");
+        let recorded = root.join("recorded.txt");
+        let editor_dir = root.join("my editor");
+        fs::create_dir_all(&editor_dir).unwrap();
+        let script = editor_dir.join("fake editor");
+        write(
+            &script,
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\" > '{}'\n",
+                recorded.display()
+            ),
+        );
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let editor = format!("'{}'", script.display());
+        let mut child = spawn_editor(&editor, &file).unwrap();
+        assert!(child.wait().unwrap().success());
+        assert_eq!(
+            fs::read_to_string(&recorded).unwrap(),
+            format!(
+                "{}\n{}\n",
+                docs.canonicalize().unwrap().display(),
+                file.canonicalize().unwrap().display()
+            )
+        );
     }
 
     #[cfg(unix)]

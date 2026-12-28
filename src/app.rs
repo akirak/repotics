@@ -43,8 +43,8 @@ use gpui::{
 use crate::{
     command::{
         ApplicationCommand, CLOSE_TAB_SHORTCUT, COMMAND_PALETTE_SHORTCUT, NEXT_TAB_SHORTCUT,
-        OPEN_DIRECTORY_SHORTCUT, PREVIOUS_TAB_SHORTCUT, PaletteCommand, PaletteEntry,
-        QUICK_OPEN_SHORTCUT, QUIT_SHORTCUT, filter_commands,
+        OPEN_DIRECTORY_SHORTCUT, OPEN_WITH_EDITOR_SHORTCUT, PREVIOUS_TAB_SHORTCUT, PaletteCommand,
+        PaletteEntry, QUICK_OPEN_SHORTCUT, QUIT_SHORTCUT, filter_commands,
     },
     diagram::{self, AlignKind, DistributeKind},
     document,
@@ -64,6 +64,7 @@ actions!(
     repotics,
     [
         OpenDirectory,
+        OpenWithEditor,
         ToggleCommandPalette,
         ToggleQuickOpen,
         CloseTab,
@@ -99,6 +100,7 @@ pub struct RunApplicationCommand {
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(OPEN_DIRECTORY_SHORTCUT, OpenDirectory, None),
+        KeyBinding::new(OPEN_WITH_EDITOR_SHORTCUT, OpenWithEditor, None),
         KeyBinding::new(COMMAND_PALETTE_SHORTCUT, ToggleCommandPalette, None),
         KeyBinding::new(QUICK_OPEN_SHORTCUT, ToggleQuickOpen, None),
         KeyBinding::new(CLOSE_TAB_SHORTCUT, CloseTab, None),
@@ -198,6 +200,7 @@ pub struct StartupOptions {
     pub view: Option<String>,
     pub edit: bool,
     pub dark: bool,
+    pub editor: Option<String>,
 }
 
 /// The root view of the Repotics desktop application.
@@ -219,6 +222,7 @@ pub struct RepoticsApp {
     tab_strip_scroll: gpui::ScrollHandle,
     revealed_header_tab: Option<(usize, HeaderTab)>,
     dark: bool,
+    editor: Option<String>,
     current_view: Option<String>,
     resolved_view: Option<ResolvedView>,
     canvas: Option<Entity<FlowCanvas>>,
@@ -306,6 +310,7 @@ impl RepoticsApp {
         let doc_toc_focus = cx.focus_handle();
         let root_focus = cx.focus_handle();
         let dark = options.dark || cx.theme().is_dark();
+        let editor = options.editor.clone();
         let startup = if options.project.is_none() {
             StartupOptions {
                 page: options.page,
@@ -338,6 +343,7 @@ impl RepoticsApp {
             tab_strip_scroll: gpui::ScrollHandle::new(),
             revealed_header_tab: None,
             dark,
+            editor,
             current_view: None,
             resolved_view: None,
             canvas: None,
@@ -979,6 +985,15 @@ impl RepoticsApp {
         self.run_application_command(ApplicationCommand::OpenDirectory, window, cx);
     }
 
+    fn open_with_editor_action(
+        &mut self,
+        _: &OpenWithEditor,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.invoke_menu_command(ApplicationCommand::OpenWithEditor, window, cx);
+    }
+
     fn open_recent_project_action(
         &mut self,
         action: &OpenRecentProject,
@@ -1035,9 +1050,106 @@ impl RepoticsApp {
         self.open_recent_workspace(project, workspace, window, cx);
     }
 
+    fn document_file_for_selected(&self, selected: &SelectedDocument) -> Option<PathBuf> {
+        selected_document_file(
+            self.project_dir.as_deref(),
+            self.workspace.as_ref(),
+            selected,
+        )
+    }
+
+    fn current_document_file(&self) -> Option<PathBuf> {
+        match self.page {
+            AppPage::Documentation => {
+                let selected = self.selected_document.as_ref()?;
+                self.document_file_for_selected(selected)
+            }
+            AppPage::ClosableTab => {
+                let active = self.active_closable_tab.as_ref()?;
+                let selected = self.selected_document_for_tab(active)?;
+                self.document_file_for_selected(&selected)
+            }
+            _ => None,
+        }
+    }
+
+    fn open_current_document_with_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.current_document_file() else {
+            return;
+        };
+        self.open_file_with_editor(path, cx);
+    }
+
+    fn open_workspace_file_with_editor(&mut self, cx: &mut Context<Self>) {
+        if self.edit_mode && self.dirty.load(Ordering::Relaxed) {
+            self.notify(
+                "Save or discard layout changes before opening the workspace file with an editor.",
+                Severity::Warning,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        let Some(path) = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.path.clone())
+        else {
+            return;
+        };
+        self.open_file_with_editor(path, cx);
+    }
+
+    fn open_file_with_editor(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.clone() else {
+            self.notify(
+                "No editor configured. Set `editor` in config.toml or the EDITOR environment variable.",
+                Severity::Danger,
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        let display_path = path.display().to_string();
+        let mut child = match project::spawn_editor(&editor, &path) {
+            Ok(child) => child,
+            Err(error) => {
+                self.notify(
+                    format!("Could not open {display_path} with editor `{editor}`: {error:#}"),
+                    Severity::Danger,
+                    cx,
+                );
+                cx.notify();
+                return;
+            }
+        };
+        let task = cx.background_spawn(async move { child.wait() });
+        cx.spawn(async move |this, cx| {
+            let failed = match task.await {
+                Ok(status) => !status.success(),
+                Err(_) => true,
+            };
+            if failed {
+                let _ = this.update(cx, |this, cx| {
+                    this.notify(
+                        format!(
+                            "Could not open {display_path} with editor `{editor}`. Check the editor setting or EDITOR."
+                        ),
+                        Severity::Danger,
+                        cx,
+                    );
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn is_application_command_available(&self, command: ApplicationCommand) -> bool {
         match command {
             ApplicationCommand::OpenDirectory | ApplicationCommand::ToggleTheme => true,
+            ApplicationCommand::OpenWithEditor => self.current_document_file().is_some(),
+            ApplicationCommand::OpenWorkspaceFileWithEditor => self.workspace.is_some(),
             ApplicationCommand::Dashboard => {
                 self.project_dir.is_some() && self.page != AppPage::Dashboard
             }
@@ -1118,6 +1230,10 @@ impl RepoticsApp {
                 self.toggle_edit_mode(window, cx)
             }
             ApplicationCommand::OpenDirectory => self.choose_project_directory(window, cx),
+            ApplicationCommand::OpenWithEditor => self.open_current_document_with_editor(cx),
+            ApplicationCommand::OpenWorkspaceFileWithEditor => {
+                self.open_workspace_file_with_editor(cx)
+            }
             ApplicationCommand::QuickOpen => self.open_quick_open(window, cx),
             ApplicationCommand::Redo => self.redo(cx),
             ApplicationCommand::SaveLayout => self.save_layout(cx),
@@ -5186,6 +5302,17 @@ impl RepoticsApp {
             .flex_none()
             .items_center()
             .gap_2()
+            .when_some(source_file, |controls, path| {
+                controls.child(
+                    IconButton::new("doc-open-with-editor", IconName::Pencil)
+                        .variant(ButtonVariant::Ghost)
+                        .size(ControlSize::Sm)
+                        .tooltip("Open with editor")
+                        .on_click(cx.listener(move |this, _, _window, cx| {
+                            this.open_file_with_editor(path.clone(), cx);
+                        })),
+                )
+            })
             .when(open_in_tab, |controls| {
                 controls.child(
                     IconButton::new("doc-open-in-tab", IconName::ExternalLink)
@@ -6501,6 +6628,32 @@ fn folder_has_direct_markdown(files: &[&project_index::ProjectFile], folder: &st
         .any(|file| document_parent(&file.path) == folder)
 }
 
+fn selected_document_file(
+    project_dir: Option<&Path>,
+    workspace: Option<&LoadedWorkspace>,
+    selected: &SelectedDocument,
+) -> Option<PathBuf> {
+    match selected {
+        SelectedDocument::WorkspaceSection(key) => {
+            let workspace = workspace?;
+            let present = workspace.sections.iter().any(|section| &section.key == key);
+            (present && workspace.path.is_file()).then(|| workspace.path.clone())
+        }
+        SelectedDocument::WorkspaceAdr(key) => {
+            let workspace = workspace?;
+            let present = workspace
+                .decisions
+                .iter()
+                .any(|decision| &decision.key == key);
+            (present && workspace.path.is_file()).then(|| workspace.path.clone())
+        }
+        SelectedDocument::ProjectDocument(path) | SelectedDocument::ProjectAdr(path) => {
+            let path = project_index::key_path(project_dir?, path);
+            path.is_file().then_some(path)
+        }
+    }
+}
+
 fn project_document_selection(file: &project_index::ProjectFile) -> SelectedDocument {
     if file.kind == ProjectFileKind::Adr {
         SelectedDocument::ProjectAdr(file.path.clone())
@@ -7007,6 +7160,7 @@ impl RepoticsApp {
             .track_focus(&self.root_focus)
             .on_action(cx.listener(Self::run_application_command_action))
             .on_action(cx.listener(Self::open_directory_action))
+            .on_action(cx.listener(Self::open_with_editor_action))
             .on_action(cx.listener(Self::open_recent_project_action))
             .on_action(cx.listener(Self::open_recent_workspace_action))
             .on_action(cx.listener(Self::toggle_command_palette_action))
@@ -7428,6 +7582,87 @@ mod tests {
                 TreeNode::new("workspace:sub/model.dsl", "sub/model.dsl"),
             ]
         );
+    }
+
+    #[test]
+    fn selected_document_file_maps_documents_to_their_source_files() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "repotics-app-doc-file-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let workspace_path = root.join("workspace.json");
+        let workspace_text = r##"{
+            "name": "Example",
+            "model": {
+                "people": [{
+                    "id": "1", "name": "Alice", "tags": "Element,Person",
+                    "relationships": []
+                }],
+                "softwareSystems": []
+            },
+            "views": {},
+            "documentation": {
+                "sections": [{
+                    "filename": "01-intro.md", "order": 1, "content": "# Intro"
+                }],
+                "decisions": [{
+                    "id": "1", "title": "Use rust", "status": "Accepted",
+                    "content": "# 1. Use rust"
+                }]
+            }
+        }"##;
+        std::fs::write(&workspace_path, workspace_text).unwrap();
+        let workspace = LoadedWorkspace::from_text(workspace_path.clone(), workspace_text).unwrap();
+        let document_path = root.join("README.md");
+        std::fs::write(&document_path, "# Readme\n").unwrap();
+
+        assert_eq!(
+            selected_document_file(
+                Some(&root),
+                Some(&workspace),
+                &SelectedDocument::WorkspaceSection(workspace.sections[0].key.clone())
+            ),
+            Some(workspace_path.clone())
+        );
+        assert_eq!(
+            selected_document_file(
+                Some(&root),
+                Some(&workspace),
+                &SelectedDocument::WorkspaceAdr(workspace.decisions[0].key.clone())
+            ),
+            Some(workspace_path.clone())
+        );
+        assert_eq!(
+            selected_document_file(
+                Some(&root),
+                Some(&workspace),
+                &SelectedDocument::ProjectDocument("README.md".into())
+            ),
+            Some(document_path)
+        );
+        assert_eq!(
+            selected_document_file(
+                Some(&root),
+                Some(&workspace),
+                &SelectedDocument::WorkspaceSection("missing".into())
+            ),
+            None
+        );
+        assert_eq!(
+            selected_document_file(
+                Some(&root),
+                Some(&workspace),
+                &SelectedDocument::ProjectAdr("missing.md".into())
+            ),
+            None
+        );
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
