@@ -4990,8 +4990,13 @@ impl RepoticsApp {
                     .parent()
                     .map(Arc::from)
                     .unwrap_or_else(|| Arc::from(Path::new(".")));
+                let workspace_file = workspace
+                    .path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| workspace.path.display().to_string());
                 (
-                    section.scope_label.clone(),
+                    format!("workspace:{workspace_file}"),
                     section.title.clone(),
                     section.content.clone(),
                     base,
@@ -5094,7 +5099,7 @@ impl RepoticsApp {
                     )
                 } else {
                     (
-                        "Project document".to_string(),
+                        String::new(),
                         parsed.title,
                         parsed.body,
                         base,
@@ -5110,6 +5115,9 @@ impl RepoticsApp {
         };
 
         let mut badges: Vec<AnyElement> = Vec::new();
+        if let Some(chip) = nonempty_text(Some(label.as_str())) {
+            badges.push(Badge::new(chip).tone(Tone::Neutral).into_any_element());
+        }
         if let Some(number) = nonempty_text(adr_number.as_deref()) {
             badges.push(
                 Badge::new(format!("ADR {}", decision_number(&number)))
@@ -5164,13 +5172,6 @@ impl RepoticsApp {
             .flex_col()
             .gap_1()
             .min_w_0()
-            .child(
-                div()
-                    .text_size(theme.text_size(TextSize::Xs))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(colors.fg_subtle)
-                    .child(label),
-            )
             .when_some(badge_row, |block, badges| block.child(badges))
             .child(
                 div()
@@ -5187,9 +5188,10 @@ impl RepoticsApp {
             .gap_2()
             .when(open_in_tab, |controls| {
                 controls.child(
-                    Button::new("doc-open-in-tab", "Open in tab")
+                    IconButton::new("doc-open-in-tab", IconName::ExternalLink)
                         .variant(ButtonVariant::Ghost)
                         .size(ControlSize::Sm)
+                        .tooltip("Open in tab")
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_document_in_closable_tab(
                                 selected_for_button.clone(),
@@ -5217,8 +5219,8 @@ impl RepoticsApp {
             .justify_between()
             .gap_4()
             .px(px(32.0))
-            .pt(px(24.0))
-            .pb(px(16.0))
+            .pt(px(16.0))
+            .pb(px(12.0))
             .border_b_1()
             .border_color(colors.border)
             .child(title_block)

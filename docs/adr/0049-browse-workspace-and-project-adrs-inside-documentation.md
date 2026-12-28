@@ -8,6 +8,8 @@ Amended
 
 Amended by [50. Display documents in closable tabs](0050-display-documents-in-closable-tabs.md): the Header adds a closable tab per open document after Documentation, and Recently visited pins sticky entries for those documents.
 
+Amended by [52. Slim the document header with chips](0052-slim-the-document-header-with-chips.md): the document header replaces its label row with chips for workspace documentation sections, workspace ADRs and Project ADRs, and drops the Project document caption.
+
 Amends [36. Open a project before a workspace](0036-open-a-project-before-a-workspace.md): the Header tabs are Dashboard, C4 and Documentation, with Documentation covering ADRs.
 
 Amends [40. Index project files and loaded workspace objects in SQLite](0040-index-project-files-and-workspace-objects-in-sqlite.md): Quick open opens workspace and Project ADRs in Documentation at their location.

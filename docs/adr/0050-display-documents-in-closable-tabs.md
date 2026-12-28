@@ -8,6 +8,8 @@ Amended
 
 Amended by [51. Switch between Header tabs with shortcuts](0051-switch-between-header-tabs-with-shortcuts.md): *Next tab* and *Previous tab* Palette commands and platform Shortcuts cycle through every Header tab, and the Header reveals the active tab when it changes.
 
+Amended by [52. Slim the document header with chips](0052-slim-the-document-header-with-chips.md): the document header's *Open in tab* text button becomes an external-link icon button in Documentation, and a workspace documentation section shows a chip naming its workspace file.
+
 Amends [47. Select documentation locations with TreeSelect and remember per-project recent documents](0047-select-documentation-locations-with-tree-select-and-recent-documents.md): a document in a closable tab becomes a sticky entry recorded once instead of moving to the top on every open.
 Amends [49. Browse workspace and Project ADRs inside Documentation](0049-browse-workspace-and-project-adrs-inside-documentation.md): the Header adds a closable tab per open document after Documentation, and Recently visited pins sticky entries for those documents.
 

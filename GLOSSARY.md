@@ -79,6 +79,10 @@ _Avoid_: toolbar, app bar, navbar
 A **Header** tab that displays one document — a documentation section, **Project document**, workspace ADR or **Project ADR** — without the Documentation sidebar, and carries a close button. Each **Project** remembers its open closable tabs, their order and any default closable tab the reader closed; root `README.md` and `GLOSSARY.md` **Project document**s open in closable tabs by default. A workspace document's closable tab belongs to its **Workspace file** and loads that workspace file again when activated.
 _Avoid_: document tab, pinned tab, closable document tab
 
+**Document header**:
+The title area above a rendered document in the Documentation page and in a **Closable tab**: a chip for a documentation section (`workspace:` followed by its **Workspace file** basename), a workspace ADR (its documentation scope) or a **Project ADR**; metadata badges; the document title; and the document controls on the right, including the *Open in tab* icon button in Documentation. A **Project document** shows no chip.
+_Avoid_: doc header, document title bar, document type label
+
 **Sticky entry**:
 A **Recently visited** row for a document that is in a **Closable tab**. It is recorded once when the document enters a tab, appears highlighted above the ordinary rows in closable-tab order, never moves or duplicates on later visits, opens its **Closable tab** when selected, and returns to its ordinary place in the history when the tab closes.
 _Avoid_: pinned entry, pinned history entry
