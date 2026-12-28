@@ -27,6 +27,16 @@ pub(crate) const CLOSE_TAB_SHORTCUT: &str = "cmd-w";
 #[cfg(not(target_os = "macos"))]
 pub(crate) const CLOSE_TAB_SHORTCUT: &str = "ctrl-w";
 
+#[cfg(target_os = "macos")]
+pub(crate) const NEXT_TAB_SHORTCUT: &str = "cmd-alt-right";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const NEXT_TAB_SHORTCUT: &str = "ctrl-tab";
+
+#[cfg(target_os = "macos")]
+pub(crate) const PREVIOUS_TAB_SHORTCUT: &str = "cmd-alt-left";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const PREVIOUS_TAB_SHORTCUT: &str = "ctrl-shift-tab";
+
 /// A user-invokable operation in the command catalog, with one stable title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ApplicationCommand {
@@ -121,21 +131,27 @@ impl ApplicationCommand {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PaletteCommand {
     CloseTab,
+    NextTab,
+    PreviousTab,
 }
 
 impl PaletteCommand {
     /// Every palette command in palette order.
-    pub(crate) const ALL: [Self; 1] = [Self::CloseTab];
+    pub(crate) const ALL: [Self; 3] = [Self::CloseTab, Self::NextTab, Self::PreviousTab];
 
     pub(crate) fn title(self) -> &'static str {
         match self {
             Self::CloseTab => "Close tab",
+            Self::NextTab => "Next tab",
+            Self::PreviousTab => "Previous tab",
         }
     }
 
     pub(crate) fn shortcut(self) -> Option<&'static str> {
         match self {
             Self::CloseTab => Some(CLOSE_TAB_SHORTCUT),
+            Self::NextTab => Some(NEXT_TAB_SHORTCUT),
+            Self::PreviousTab => Some(PREVIOUS_TAB_SHORTCUT),
         }
     }
 }
@@ -256,6 +272,28 @@ mod tests {
         assert_eq!(
             PaletteEntry::Palette(PaletteCommand::CloseTab).shortcut(),
             Some(CLOSE_TAB_SHORTCUT)
+        );
+    }
+
+    #[test]
+    fn palette_tab_navigation_commands_have_shortcuts() {
+        assert_eq!(
+            PaletteCommand::ALL,
+            [
+                PaletteCommand::CloseTab,
+                PaletteCommand::NextTab,
+                PaletteCommand::PreviousTab,
+            ]
+        );
+        assert_eq!(PaletteCommand::NextTab.title(), "Next tab");
+        assert_eq!(PaletteCommand::PreviousTab.title(), "Previous tab");
+        assert_eq!(
+            PaletteEntry::Palette(PaletteCommand::NextTab).shortcut(),
+            Some(NEXT_TAB_SHORTCUT)
+        );
+        assert_eq!(
+            PaletteEntry::Palette(PaletteCommand::PreviousTab).shortcut(),
+            Some(PREVIOUS_TAB_SHORTCUT)
         );
     }
 

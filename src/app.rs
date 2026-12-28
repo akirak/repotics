@@ -42,8 +42,9 @@ use gpui::{
 
 use crate::{
     command::{
-        ApplicationCommand, CLOSE_TAB_SHORTCUT, COMMAND_PALETTE_SHORTCUT, OPEN_DIRECTORY_SHORTCUT,
-        PaletteCommand, PaletteEntry, QUICK_OPEN_SHORTCUT, QUIT_SHORTCUT, filter_commands,
+        ApplicationCommand, CLOSE_TAB_SHORTCUT, COMMAND_PALETTE_SHORTCUT, NEXT_TAB_SHORTCUT,
+        OPEN_DIRECTORY_SHORTCUT, PREVIOUS_TAB_SHORTCUT, PaletteCommand, PaletteEntry,
+        QUICK_OPEN_SHORTCUT, QUIT_SHORTCUT, filter_commands,
     },
     diagram::{self, AlignKind, DistributeKind},
     document,
@@ -66,6 +67,8 @@ actions!(
         ToggleCommandPalette,
         ToggleQuickOpen,
         CloseTab,
+        NextTab,
+        PreviousTab,
         Quit,
         ShowAbout
     ]
@@ -99,6 +102,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(COMMAND_PALETTE_SHORTCUT, ToggleCommandPalette, None),
         KeyBinding::new(QUICK_OPEN_SHORTCUT, ToggleQuickOpen, None),
         KeyBinding::new(CLOSE_TAB_SHORTCUT, CloseTab, None),
+        KeyBinding::new(NEXT_TAB_SHORTCUT, NextTab, None),
+        KeyBinding::new(PREVIOUS_TAB_SHORTCUT, PreviousTab, None),
         KeyBinding::new(QUIT_SHORTCUT, Quit, None),
     ]);
 }
@@ -142,6 +147,23 @@ impl AppPage {
             Self::Diagrams => "diagrams",
             Self::Documentation => "docs",
             Self::ClosableTab => "tab",
+        }
+    }
+}
+
+/// One tab in the Header strip, in strip order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeaderTab {
+    Page(AppPage),
+    Closable(VisitedDocument),
+}
+
+impl HeaderTab {
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Page(left), Self::Page(right)) => left == right,
+            (Self::Closable(left), Self::Closable(right)) => left.same_target(right),
+            _ => false,
         }
     }
 }
@@ -194,6 +216,8 @@ pub struct RepoticsApp {
     closable_tabs: ClosableTabs,
     active_closable_tab: Option<VisitedDocument>,
     page: AppPage,
+    tab_strip_scroll: gpui::ScrollHandle,
+    revealed_header_tab: Option<(usize, HeaderTab)>,
     dark: bool,
     current_view: Option<String>,
     resolved_view: Option<ResolvedView>,
@@ -311,6 +335,8 @@ impl RepoticsApp {
             closable_tabs: ClosableTabs::open(),
             active_closable_tab: None,
             page: AppPage::Dashboard,
+            tab_strip_scroll: gpui::ScrollHandle::new(),
+            revealed_header_tab: None,
             dark,
             current_view: None,
             resolved_view: None,
@@ -418,6 +444,8 @@ impl RepoticsApp {
         self.project_dir = Some(project_dir.clone());
         self.workspace_files = project::discover_workspace_files(&project_dir);
         self.page = AppPage::Dashboard;
+        self.tab_strip_scroll.set_offset(point(px(0.0), px(0.0)));
+        self.revealed_header_tab = None;
         if let Err(error) = self.recent_projects.record(&project_dir) {
             log::warn!("Could not record recent project: {error:#}");
         }
@@ -1365,13 +1393,35 @@ impl RepoticsApp {
     }
 
     fn close_tab_action(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_command_shortcut_action(PaletteCommand::CloseTab, window, cx);
+    }
+
+    fn next_tab_action(&mut self, _: &NextTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_command_shortcut_action(PaletteCommand::NextTab, window, cx);
+    }
+
+    fn previous_tab_action(
+        &mut self,
+        _: &PreviousTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.palette_command_shortcut_action(PaletteCommand::PreviousTab, window, cx);
+    }
+
+    fn palette_command_shortcut_action(
+        &mut self,
+        command: PaletteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.palette_open || self.quick_open_open || self.about_open || self.overview_open {
             return;
         }
-        if !self.is_palette_command_available(PaletteCommand::CloseTab) {
+        if !self.is_palette_command_available(command) {
             return;
         }
-        self.run_palette_command(PaletteCommand::CloseTab, window, cx);
+        self.run_palette_command(command, window, cx);
     }
 
     fn quit_action(&mut self, _: &Quit, _window: &mut Window, cx: &mut Context<Self>) {
@@ -1495,6 +1545,7 @@ impl RepoticsApp {
     fn is_palette_command_available(&self, command: PaletteCommand) -> bool {
         match command {
             PaletteCommand::CloseTab => self.is_visiting_closable_tab(),
+            PaletteCommand::NextTab | PaletteCommand::PreviousTab => self.header_tabs().len() >= 2,
         }
     }
 
@@ -1506,6 +1557,8 @@ impl RepoticsApp {
     ) {
         match command {
             PaletteCommand::CloseTab => self.close_active_closable_tab(window, cx),
+            PaletteCommand::NextTab => self.cycle_header_tab(true, window, cx),
+            PaletteCommand::PreviousTab => self.cycle_header_tab(false, window, cx),
         }
         self.sync_menus(cx);
         cx.notify();
@@ -3383,6 +3436,79 @@ impl RepoticsApp {
         cx.notify();
     }
 
+    fn header_tabs(&self) -> Vec<HeaderTab> {
+        let Some(project) = self.project_dir.as_deref() else {
+            return Vec::new();
+        };
+        let mut tabs = vec![HeaderTab::Page(AppPage::Dashboard)];
+        if self.workspace.is_some() {
+            tabs.push(HeaderTab::Page(AppPage::Diagrams));
+        }
+        if self.has_reader_documents() {
+            tabs.push(HeaderTab::Page(AppPage::Documentation));
+        }
+        tabs.extend(
+            self.closable_tabs
+                .tabs(project)
+                .iter()
+                .cloned()
+                .map(HeaderTab::Closable),
+        );
+        tabs
+    }
+
+    fn header_tab_is_active(&self, tab: &HeaderTab) -> bool {
+        match tab {
+            HeaderTab::Page(page) => self.page == *page,
+            HeaderTab::Closable(target) => {
+                self.page == AppPage::ClosableTab
+                    && self
+                        .active_closable_tab
+                        .as_ref()
+                        .is_some_and(|active| active.same_target(target))
+            }
+        }
+    }
+
+    fn active_header_tab(&self) -> Option<(usize, HeaderTab)> {
+        self.header_tabs()
+            .into_iter()
+            .enumerate()
+            .find(|(_, tab)| self.header_tab_is_active(tab))
+    }
+
+    fn reveal_active_header_tab(&mut self) {
+        let active = self.active_header_tab();
+        let unchanged = match (&self.revealed_header_tab, &active) {
+            (Some((previous_index, previous_tab)), Some((index, tab))) => {
+                previous_index == index && previous_tab.matches(tab)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        if let Some((index, _)) = &active {
+            self.tab_strip_scroll.scroll_to_item(*index);
+        }
+        self.revealed_header_tab = active;
+    }
+
+    fn cycle_header_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs = self.header_tabs();
+        let Some(current) = tabs.iter().position(|tab| self.header_tab_is_active(tab)) else {
+            return;
+        };
+        let Some(next) = step_header_tab_index(current, tabs.len(), forward) else {
+            return;
+        };
+        match tabs[next].clone() {
+            HeaderTab::Page(page) => self.select_page(page, window, cx),
+            HeaderTab::Closable(target) => self.activate_closable_tab(target, window, cx),
+        }
+    }
+
     fn show_workspace_document(&mut self, key: String, cx: &mut Context<Self>) {
         if !self.prepare_documentation_page(cx) {
             return;
@@ -4390,6 +4516,7 @@ impl RepoticsApp {
             .min_w_0()
             .items_center()
             .gap_1()
+            .track_scroll(&self.tab_strip_scroll)
             .overflow_x_scroll()
             .children(tab_items);
 
@@ -6883,6 +7010,8 @@ impl RepoticsApp {
             .on_action(cx.listener(Self::toggle_command_palette_action))
             .on_action(cx.listener(Self::toggle_quick_open_action))
             .on_action(cx.listener(Self::close_tab_action))
+            .on_action(cx.listener(Self::next_tab_action))
+            .on_action(cx.listener(Self::previous_tab_action))
             .on_action(cx.listener(Self::quit_action))
             .on_action(cx.listener(Self::show_about_action))
             .child(self.menu_bar(window, cx))
@@ -6940,6 +7069,7 @@ impl Render for RepoticsApp {
             let body = self.wizard_page(cx);
             return self.window_frame(body, window, cx);
         }
+        self.reveal_active_header_tab();
         let body = if let Some(error) = &self.load_error
             && self.page != AppPage::Dashboard
         {
@@ -6976,6 +7106,19 @@ impl Render for RepoticsApp {
             .into_any_element();
         self.window_frame(content, window, cx)
     }
+}
+
+fn step_header_tab_index(current: usize, count: usize, forward: bool) -> Option<usize> {
+    if count < 2 || current >= count {
+        return None;
+    }
+    Some(if forward {
+        (current + 1) % count
+    } else if current == 0 {
+        count - 1
+    } else {
+        current - 1
+    })
 }
 
 fn decision_number(id: &str) -> String {
@@ -7308,5 +7451,16 @@ mod tests {
             Some(StartupPage::Documentation)
         );
         assert_eq!(StartupPage::from_slug("unknown"), None);
+    }
+
+    #[test]
+    fn header_tab_cycle_wraps_in_both_directions() {
+        assert_eq!(step_header_tab_index(0, 3, true), Some(1));
+        assert_eq!(step_header_tab_index(2, 3, true), Some(0));
+        assert_eq!(step_header_tab_index(0, 3, false), Some(2));
+        assert_eq!(step_header_tab_index(1, 3, false), Some(0));
+        assert_eq!(step_header_tab_index(0, 2, false), Some(1));
+        assert_eq!(step_header_tab_index(0, 1, true), None);
+        assert_eq!(step_header_tab_index(3, 3, true), None);
     }
 }
