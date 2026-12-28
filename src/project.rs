@@ -19,6 +19,8 @@ use crate::model::LoadedWorkspace;
 const RECENT_LIMIT: usize = 10;
 const VISITED_LIMIT: usize = 20;
 const RECENTLY_VISITED_SHARE_DEFAULT: f32 = 0.3;
+/// Project-root documents that open in closable tabs by default, in order.
+pub(crate) const CLOSABLE_TAB_DEFAULTS: [&str; 2] = ["README.md", "GLOSSARY.md"];
 const SKIPPED_DIRECTORIES: &[&str] = &["target", "node_modules"];
 
 /// The storage format of a workspace file.
@@ -545,7 +547,8 @@ impl VisitedDocument {
         }
     }
 
-    fn same_target(&self, other: &Self) -> bool {
+    /// Whether two documents identify the same target.
+    pub fn same_target(&self, other: &Self) -> bool {
         match (self, other) {
             (
                 Self::Workspace {
@@ -621,10 +624,6 @@ impl RecentDocuments {
                                 rewrite = true;
                                 continue;
                             }
-                            if entries.len() == VISITED_LIMIT {
-                                rewrite = true;
-                                continue;
-                            }
                             entries.push(entry);
                         }
                         if entries.is_empty() {
@@ -657,6 +656,19 @@ impl RecentDocuments {
 
     /// Records a document as visited, moving it to the top of the Project's history.
     pub fn record(&mut self, project: &Path, document: VisitedDocument) -> Result<()> {
+        self.record_preserving(project, document, &[])
+    }
+
+    /// Records an ordinary visit while keeping the sticky entries of tabbed documents in place.
+    pub fn record_preserving(
+        &mut self,
+        project: &Path,
+        document: VisitedDocument,
+        sticky: &[VisitedDocument],
+    ) -> Result<()> {
+        if sticky.iter().any(|tab| tab.same_target(&document)) {
+            return Ok(());
+        }
         let project = canonical_project(project)
             .ok_or_else(|| anyhow!("Project directory not found: {}", project.display()))?;
         let entries = self
@@ -670,12 +682,53 @@ impl RecentDocuments {
             && first.same_target(&document)
         {
             *first = document;
+            limit_ordinary_entries(entries, sticky, VISITED_LIMIT);
             return self.save();
         }
         entries.retain(|entry| !entry.same_target(&document));
         entries.insert(0, document);
-        entries.truncate(VISITED_LIMIT);
+        limit_ordinary_entries(entries, sticky, VISITED_LIMIT);
         self.save()
+    }
+
+    /// Ensures a tabbed document has one sticky entry without moving an existing entry.
+    pub fn ensure_sticky_entry(&mut self, project: &Path, document: VisitedDocument) -> Result<()> {
+        let project = canonical_project(project)
+            .ok_or_else(|| anyhow!("Project directory not found: {}", project.display()))?;
+        let entries = self
+            .projects
+            .entry(project_store_key(&project))
+            .or_default();
+        if let Some(existing) = entries
+            .iter_mut()
+            .find(|entry| entry.same_target(&document))
+        {
+            if existing != &document {
+                *existing = document;
+                return self.save();
+            }
+            return Ok(());
+        }
+        entries.insert(0, document);
+        self.save()
+    }
+
+    /// Trims ordinary history entries to `VISITED_LIMIT`, keeping sticky entries.
+    pub fn limit_ordinary(&mut self, project: &Path, sticky: &[VisitedDocument]) -> Result<()> {
+        let Some(project) = canonical_project(project) else {
+            return Ok(());
+        };
+        let key = project_store_key(&project);
+        let Some(entries) = self.projects.get_mut(&key) else {
+            return Ok(());
+        };
+        let before = entries.len();
+        limit_ordinary_entries(entries, sticky, VISITED_LIMIT);
+        let changed = entries.len() != before;
+        if entries.is_empty() {
+            self.projects.remove(&key);
+        }
+        if changed { self.save() } else { Ok(()) }
     }
 
     /// Keeps only the entries for `project` that `keep` accepts.
@@ -721,6 +774,325 @@ impl RecentDocuments {
             )
         })
     }
+}
+
+fn limit_ordinary_entries(
+    entries: &mut Vec<VisitedDocument>,
+    sticky: &[VisitedDocument],
+    limit: usize,
+) {
+    let mut ordinary = 0;
+    entries.retain(|entry| {
+        if sticky.iter().any(|tab| tab.same_target(entry)) {
+            return true;
+        }
+        if ordinary < limit {
+            ordinary += 1;
+            true
+        } else {
+            false
+        }
+    });
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+struct StoredProjectTabs {
+    #[serde(default)]
+    open: Vec<VisitedDocument>,
+    #[serde(default)]
+    closed_defaults: Vec<String>,
+}
+
+/// The per-Project open closable tabs and defaults the reader closed.
+#[derive(Debug)]
+pub struct ClosableTabs {
+    store_path: Option<PathBuf>,
+    projects: BTreeMap<String, StoredProjectTabs>,
+}
+
+impl ClosableTabs {
+    /// Loads closable-tab state from the app's data directory under `XDG_DATA_HOME`.
+    pub fn open() -> Self {
+        let store_path = data_dir().map(|dir| dir.join("repotics").join("closable-tabs.json"));
+        Self::load_from(store_path)
+    }
+
+    fn load_from(store_path: Option<PathBuf>) -> Self {
+        let mut projects: BTreeMap<String, StoredProjectTabs> = BTreeMap::new();
+        let mut rewrite = false;
+        if let Some(store_path) = &store_path
+            && let Ok(text) = fs::read_to_string(store_path)
+        {
+            match serde_json::from_str::<BTreeMap<String, StoredProjectTabs>>(&text) {
+                Ok(stored) => {
+                    for (raw_project, project_tabs) in stored {
+                        let Some(project) = canonical_project(Path::new(&raw_project)) else {
+                            rewrite = true;
+                            continue;
+                        };
+                        let key = project_store_key(&project);
+                        if key != raw_project {
+                            rewrite = true;
+                        }
+                        let mut open = Vec::new();
+                        for tab in project_tabs.open {
+                            if !visited_document_exists(&project, &tab) {
+                                rewrite = true;
+                                continue;
+                            }
+                            if open
+                                .iter()
+                                .any(|existing: &VisitedDocument| existing.same_target(&tab))
+                            {
+                                rewrite = true;
+                                continue;
+                            }
+                            open.push(tab);
+                        }
+                        let mut closed_defaults = Vec::new();
+                        for path in project_tabs.closed_defaults {
+                            if !CLOSABLE_TAB_DEFAULTS.contains(&path.as_str()) {
+                                rewrite = true;
+                                continue;
+                            }
+                            if closed_defaults.contains(&path) {
+                                rewrite = true;
+                                continue;
+                            }
+                            if open.iter().any(|tab| {
+                                matches!(
+                                    tab,
+                                    VisitedDocument::Project { path: open_path, .. }
+                                        if open_path == &path
+                                )
+                            }) {
+                                rewrite = true;
+                                continue;
+                            }
+                            closed_defaults.push(path);
+                        }
+                        if open.is_empty() && closed_defaults.is_empty() {
+                            rewrite = true;
+                            continue;
+                        }
+                        projects.entry(key).or_insert(StoredProjectTabs {
+                            open,
+                            closed_defaults,
+                        });
+                    }
+                }
+                Err(_) => rewrite = true,
+            }
+        }
+        let tabs = Self {
+            store_path,
+            projects,
+        };
+        if rewrite && let Err(error) = tabs.save() {
+            log::warn!("Could not persist closable tabs: {error:#}");
+        }
+        tabs
+    }
+
+    /// The open closable tabs in `project`, in Header order.
+    pub fn tabs(&self, project: &Path) -> &[VisitedDocument] {
+        self.projects
+            .get(&project_store_key(project))
+            .map(|stored| stored.open.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// The default Project document paths the reader explicitly closed in `project`.
+    pub fn closed_defaults(&self, project: &Path) -> &[String] {
+        self.projects
+            .get(&project_store_key(project))
+            .map(|stored| stored.closed_defaults.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Whether `path` is a default closable tab the reader explicitly closed.
+    pub fn is_default_closed(&self, project: &Path, path: &str) -> bool {
+        self.closed_defaults(project)
+            .iter()
+            .any(|closed| closed == path)
+    }
+
+    /// Appends a tab if absent and clears its closed-default mark when it is reopened.
+    pub fn add_tab(&mut self, project: &Path, tab: VisitedDocument) -> Result<()> {
+        let project = canonical_project(project)
+            .ok_or_else(|| anyhow!("Project directory not found: {}", project.display()))?;
+        let stored = self
+            .projects
+            .entry(project_store_key(&project))
+            .or_default();
+        let mut changed = false;
+        if let VisitedDocument::Project { path, .. } = &tab {
+            let before = stored.closed_defaults.len();
+            stored.closed_defaults.retain(|closed| closed != path);
+            changed |= stored.closed_defaults.len() != before;
+        }
+        if let Some(existing) = stored
+            .open
+            .iter_mut()
+            .find(|existing| existing.same_target(&tab))
+        {
+            if existing != &tab {
+                *existing = tab;
+                changed = true;
+            }
+        } else {
+            stored.open.push(tab);
+            changed = true;
+        }
+        if changed { self.save() } else { Ok(()) }
+    }
+
+    /// Removes a tab and optionally remembers that a default tab was explicitly closed.
+    pub fn close_tab(
+        &mut self,
+        project: &Path,
+        tab: &VisitedDocument,
+        closed_default: Option<String>,
+    ) -> Result<()> {
+        let project = canonical_project(project)
+            .ok_or_else(|| anyhow!("Project directory not found: {}", project.display()))?;
+        let key = project_store_key(&project);
+        let Some(stored) = self.projects.get_mut(&key) else {
+            return Ok(());
+        };
+        let before = stored.open.len();
+        stored.open.retain(|entry| !entry.same_target(tab));
+        let mut changed = stored.open.len() != before;
+        if let Some(path) = closed_default
+            && !stored.closed_defaults.contains(&path)
+        {
+            stored.closed_defaults.push(path);
+            changed = true;
+        }
+        if stored.open.is_empty() && stored.closed_defaults.is_empty() {
+            self.projects.remove(&key);
+            return if changed { self.save() } else { Ok(()) };
+        }
+        if changed { self.save() } else { Ok(()) }
+    }
+
+    /// Replaces a Project's open tabs and closed defaults after pruning or syncing defaults.
+    pub fn replace_project(
+        &mut self,
+        project: &Path,
+        open: Vec<VisitedDocument>,
+        closed_defaults: Vec<String>,
+    ) -> Result<()> {
+        let project = canonical_project(project)
+            .ok_or_else(|| anyhow!("Project directory not found: {}", project.display()))?;
+        let key = project_store_key(&project);
+        let mut deduped = Vec::new();
+        for tab in open {
+            if !deduped
+                .iter()
+                .any(|existing: &VisitedDocument| existing.same_target(&tab))
+            {
+                deduped.push(tab);
+            }
+        }
+        let mut closed = Vec::new();
+        for path in closed_defaults {
+            if !CLOSABLE_TAB_DEFAULTS.contains(&path.as_str()) || closed.contains(&path) {
+                continue;
+            }
+            if deduped.iter().any(|tab| {
+                matches!(
+                    tab,
+                    VisitedDocument::Project { path: open_path, .. } if open_path == &path
+                )
+            }) {
+                continue;
+            }
+            closed.push(path);
+        }
+        if deduped.is_empty() && closed.is_empty() {
+            if self.projects.remove(&key).is_some() {
+                return self.save();
+            }
+            return Ok(());
+        }
+        let stored = StoredProjectTabs {
+            open: deduped,
+            closed_defaults: closed,
+        };
+        if self.projects.get(&key) == Some(&stored) {
+            return Ok(());
+        }
+        self.projects.insert(key, stored);
+        self.save()
+    }
+
+    fn save(&self) -> Result<()> {
+        let Some(store_path) = &self.store_path else {
+            return Ok(());
+        };
+        if let Some(parent) = store_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Creating data directory {}", parent.display()))?;
+        }
+        let text = serde_json::to_string_pretty(&self.projects)?;
+        fs::write(store_path, format!("{text}\n"))
+            .with_context(|| format!("Writing closable tabs {}", store_path.display()))
+    }
+}
+
+/// Inserts present default Project documents into `open` at the default-tab positions,
+/// respecting explicitly closed defaults, and returns the normalized tabs and closed paths.
+pub(crate) fn sync_default_closable_tabs(
+    open: Vec<VisitedDocument>,
+    closed_defaults: Vec<String>,
+    present: impl Fn(&str) -> bool,
+    title_for: impl Fn(&str) -> String,
+) -> (Vec<VisitedDocument>, Vec<String>) {
+    let mut tabs = open;
+    let mut closed: Vec<String> = closed_defaults
+        .into_iter()
+        .filter(|path| CLOSABLE_TAB_DEFAULTS.contains(&path.as_str()))
+        .collect();
+    closed.retain(|path| {
+        !tabs.iter().any(|tab| {
+            matches!(tab, VisitedDocument::Project { path: open_path, .. } if open_path == path)
+        })
+    });
+    for (rank, default_path) in CLOSABLE_TAB_DEFAULTS.iter().enumerate() {
+        let default_path = *default_path;
+        if !present(default_path) {
+            continue;
+        }
+        if closed.iter().any(|closed_path| closed_path == default_path) {
+            continue;
+        }
+        if tabs
+            .iter()
+            .any(|tab| matches!(tab, VisitedDocument::Project { path, .. } if path == default_path))
+        {
+            continue;
+        }
+        let tab = VisitedDocument::project(default_path, title_for(default_path));
+        let mut insert_at = tabs.len();
+        for (index, existing) in tabs.iter().enumerate() {
+            if let VisitedDocument::Project { path, .. } = existing
+                && let Some(existing_rank) = CLOSABLE_TAB_DEFAULTS
+                    .iter()
+                    .position(|candidate| candidate == &path.as_str())
+            {
+                if existing_rank > rank {
+                    insert_at = index;
+                    break;
+                }
+            } else {
+                insert_at = index;
+                break;
+            }
+        }
+        tabs.insert(insert_at, tab);
+    }
+    (tabs, closed)
 }
 
 /// The application-wide split between the Documentation location list and Recently visited.
@@ -812,7 +1184,7 @@ fn visited_document_path(project: &Path, relative: &str) -> PathBuf {
     }
 }
 
-fn visited_document_exists(project: &Path, document: &VisitedDocument) -> bool {
+pub(crate) fn visited_document_exists(project: &Path, document: &VisitedDocument) -> bool {
     match document {
         VisitedDocument::Workspace { workspace, .. }
         | VisitedDocument::WorkspaceAdr { workspace, .. } => {
@@ -1273,6 +1645,208 @@ mod tests {
             DocumentationSplit::load_from(Some(store)).recently_visited_share(),
             RECENTLY_VISITED_SHARE_DEFAULT
         );
+    }
+
+    fn tab_label(tab: &VisitedDocument) -> String {
+        match tab {
+            VisitedDocument::Project { path, .. } => path.clone(),
+            VisitedDocument::Workspace { key, .. } => format!("section:{key}"),
+            VisitedDocument::WorkspaceAdr { key, .. } => format!("adr:{key}"),
+        }
+    }
+
+    #[test]
+    fn closable_tabs_persist_close_defaults_reopen_and_prune() {
+        let temp = TempDir::new("repotics-tabs").unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let store = root.join("data/closable-tabs.json");
+        let project = root.join("project");
+        fs::create_dir_all(project.join("docs")).unwrap();
+        let project = project.canonicalize().unwrap();
+        write(&project.join("README.md"), "# Readme\n");
+        write(&project.join("GLOSSARY.md"), "# Glossary\n");
+        write(&project.join("docs/guide.md"), "# Guide\n");
+        write(&project.join("workspace.json"), "{}");
+
+        let readme = VisitedDocument::project("README.md", "Repotics");
+        let guide = VisitedDocument::project("docs/guide.md", "Guide");
+        let workspace =
+            VisitedDocument::workspace("workspace.json", "section:0", "Overview", "Workspace");
+        let mut tabs = ClosableTabs::load_from(Some(store.clone()));
+        assert!(tabs.tabs(&project).is_empty());
+
+        tabs.add_tab(&project, readme.clone()).unwrap();
+        tabs.add_tab(&project, guide.clone()).unwrap();
+        tabs.add_tab(&project, workspace.clone()).unwrap();
+        assert_eq!(
+            tabs.tabs(&project).to_vec(),
+            vec![readme.clone(), guide.clone(), workspace.clone()]
+        );
+        tabs.add_tab(&project, readme.clone()).unwrap();
+        assert_eq!(tabs.tabs(&project).len(), 3);
+
+        tabs.close_tab(&project, &readme, Some("README.md".into()))
+            .unwrap();
+        assert_eq!(
+            tabs.tabs(&project).to_vec(),
+            vec![guide.clone(), workspace.clone()]
+        );
+        assert!(tabs.is_default_closed(&project, "README.md"));
+        assert!(!tabs.is_default_closed(&project, "GLOSSARY.md"));
+
+        let mut reloaded = ClosableTabs::load_from(Some(store.clone()));
+        assert_eq!(
+            reloaded.tabs(&project).to_vec(),
+            vec![guide.clone(), workspace.clone()]
+        );
+        assert!(reloaded.is_default_closed(&project, "README.md"));
+
+        reloaded.add_tab(&project, readme.clone()).unwrap();
+        assert_eq!(
+            reloaded.tabs(&project).to_vec(),
+            vec![guide.clone(), workspace.clone(), readme.clone()]
+        );
+        assert!(!reloaded.is_default_closed(&project, "README.md"));
+
+        reloaded.close_tab(&project, &guide, None).unwrap();
+        assert_eq!(
+            reloaded.tabs(&project).to_vec(),
+            vec![workspace.clone(), readme.clone()]
+        );
+        assert!(!reloaded.is_default_closed(&project, "docs/guide.md"));
+
+        fs::remove_file(project.join("workspace.json")).unwrap();
+        let reloaded = ClosableTabs::load_from(Some(store.clone()));
+        assert_eq!(reloaded.tabs(&project).to_vec(), vec![readme.clone()]);
+
+        fs::remove_file(project.join("README.md")).unwrap();
+        let reloaded = ClosableTabs::load_from(Some(store));
+        assert!(reloaded.tabs(&project).is_empty());
+        assert!(!reloaded.is_default_closed(&project, "README.md"));
+    }
+
+    #[test]
+    fn default_closable_tabs_keep_order_closed_state_and_reopened_position() {
+        let present = |path: &str| path == "README.md" || path == "GLOSSARY.md";
+        let title = |path: &str| path.to_string();
+        let (tabs, closed) = sync_default_closable_tabs(Vec::new(), Vec::new(), present, title);
+        assert_eq!(
+            tabs.iter().map(tab_label).collect::<Vec<_>>(),
+            vec!["README.md", "GLOSSARY.md"]
+        );
+        assert!(closed.is_empty());
+
+        let (tabs, closed) = sync_default_closable_tabs(
+            Vec::new(),
+            vec!["README.md".into(), "other.md".into()],
+            present,
+            title,
+        );
+        assert_eq!(
+            tabs.iter().map(tab_label).collect::<Vec<_>>(),
+            vec!["GLOSSARY.md"]
+        );
+        assert_eq!(closed, vec!["README.md"]);
+
+        let guide = VisitedDocument::project("docs/guide.md", "Guide");
+        let (tabs, _) = sync_default_closable_tabs(vec![guide.clone()], Vec::new(), present, title);
+        assert_eq!(
+            tabs.iter().map(tab_label).collect::<Vec<_>>(),
+            vec!["README.md", "GLOSSARY.md", "docs/guide.md"]
+        );
+
+        let readme = VisitedDocument::project("README.md", "Readme");
+        let only_readme = |path: &str| path == "README.md";
+        let (tabs, _) = sync_default_closable_tabs(
+            vec![guide.clone(), readme.clone()],
+            Vec::new(),
+            only_readme,
+            title,
+        );
+        assert_eq!(
+            tabs.iter().map(tab_label).collect::<Vec<_>>(),
+            vec!["docs/guide.md", "README.md"]
+        );
+    }
+
+    #[test]
+    fn recent_documents_sticky_entries_never_move_and_avoid_ordinary_cap() {
+        let temp = TempDir::new("repotics-sticky").unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let store = root.join("data/recently-visited.json");
+        let project = root.join("project");
+        fs::create_dir_all(project.join("docs")).unwrap();
+        let project = project.canonicalize().unwrap();
+        let mut recent = RecentDocuments::load_from(Some(store.clone()));
+
+        for index in 0..20 {
+            let path = format!("docs/doc-{index}.md");
+            write(&project.join(&path), "# Doc\n");
+            recent
+                .record(
+                    &project,
+                    VisitedDocument::project(path, format!("Doc {index}")),
+                )
+                .unwrap();
+        }
+        assert_eq!(recent.entries(&project).len(), VISITED_LIMIT);
+
+        write(&project.join("sticky.md"), "# Sticky\n");
+        let sticky = VisitedDocument::project("sticky.md", "Sticky");
+        recent
+            .ensure_sticky_entry(&project, sticky.clone())
+            .unwrap();
+        assert_eq!(recent.entries(&project)[0], sticky);
+        assert_eq!(recent.entries(&project).len(), VISITED_LIMIT + 1);
+
+        recent
+            .record_preserving(
+                &project,
+                VisitedDocument::project("sticky.md", "Changed"),
+                std::slice::from_ref(&sticky),
+            )
+            .unwrap();
+        assert_eq!(recent.entries(&project)[0], sticky);
+        assert_eq!(recent.entries(&project).len(), VISITED_LIMIT + 1);
+
+        write(&project.join("extra.md"), "# Extra\n");
+        let extra = VisitedDocument::project("extra.md", "Extra");
+        recent
+            .record_preserving(&project, extra.clone(), std::slice::from_ref(&sticky))
+            .unwrap();
+        assert_eq!(recent.entries(&project)[0], extra);
+        assert_eq!(recent.entries(&project).len(), VISITED_LIMIT + 1);
+        assert!(
+            recent
+                .entries(&project)
+                .iter()
+                .any(|entry| entry == &sticky)
+        );
+        assert!(!recent.entries(&project).iter().any(
+            |entry| matches!(entry, VisitedDocument::Project { path, .. } if path == "docs/doc-0.md")
+        ));
+
+        let before = recent
+            .entries(&project)
+            .iter()
+            .position(|entry| {
+                matches!(entry, VisitedDocument::Project { path, .. } if path == "docs/doc-10.md")
+            })
+            .unwrap();
+        let updated = VisitedDocument::project("docs/doc-10.md", "Doc 10 updated");
+        recent
+            .ensure_sticky_entry(&project, updated.clone())
+            .unwrap();
+        assert_eq!(recent.entries(&project)[before], updated);
+        assert_eq!(
+            recent.entries(&project).iter().position(|entry| {
+                matches!(entry, VisitedDocument::Project { path, .. } if path == "docs/doc-10.md")
+            }),
+            Some(before)
+        );
+
+        let reloaded = RecentDocuments::load_from(Some(store));
+        assert_eq!(reloaded.entries(&project).len(), VISITED_LIMIT + 1);
     }
 
     #[cfg(unix)]

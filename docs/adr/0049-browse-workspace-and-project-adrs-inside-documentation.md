@@ -4,7 +4,9 @@ Date: 2026-12-26
 
 ## Status
 
-Accepted
+Amended
+
+Amended by [50. Display documents in closable tabs](0050-display-documents-in-closable-tabs.md): the Header adds a closable tab per open document after Documentation, and Recently visited pins sticky entries for those documents.
 
 Amends [36. Open a project before a workspace](0036-open-a-project-before-a-workspace.md): the Header tabs are Dashboard, C4 and Documentation, with Documentation covering ADRs.
 

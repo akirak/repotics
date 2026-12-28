@@ -24,11 +24,15 @@ The per-user choices Repotics reads at startup from a TOML file under XDG config
 _Avoid_: preferences, user configuration (a **Workspace** carries its own `configuration` object)
 
 **Application command**:
-A user-invokable operation in Repotics's command catalog, offered under one stable title, with an optional **Shortcut** and rules for when the operation is available. Every Application command has a place in the **Menu bar** and the **Command palette**: the Menu bar shows it disabled when unavailable, and the palette lists it when available. Operations outside the catalog, such as *Quit*, *About* and opening the **Command palette**, never appear in the Command palette.
+A user-invokable operation in Repotics's command catalog, offered under one stable title, with an optional **Shortcut** and rules for when the operation is available. Every Application command has a place in the **Menu bar** and the **Command palette**: the Menu bar shows it disabled when unavailable, and the palette lists it when available. Operations that are neither Application commands nor **Palette command**s, such as *Quit*, *About* and opening the **Command palette**, never appear in the Command palette.
 _Avoid_: action, menu item (that is one place an operation appears)
 
+**Palette command**:
+An operation in Repotics's command catalog, offered under one stable title, with an optional **Shortcut** and rules for when it is available, that appears only in the **Command palette** and never in the **Menu bar**. The Command palette lists an available Palette command alongside available **Application command**s; *Close tab* is one.
+_Avoid_: menu command, hidden command
+
 **Command palette**:
-The surface that lists available **Application command**s filtered by title, shows each command's **Shortcut** when it has one, and invokes the selected command. The **View menu**'s *Command palette* item opens it.
+The surface that lists available **Application command**s and **Palette command**s filtered by title, shows each command's **Shortcut** when it has one, and invokes the selected command. The **View menu**'s *Command palette* item opens it.
 _Avoid_: command completion interface, completion menu, command menu
 
 **About dialog**:
@@ -56,7 +60,7 @@ The surface that lists a **Project**'s files and the **View**s, documentation se
 _Avoid_: completion interface, command palette (that lists **Application command**s), file picker (that is the operating system's dialog)
 
 **Shortcut**:
-The key combination bound to an operation, whether an **Application command** or a menu operation such as *Quit*.
+The key combination bound to an operation, whether an **Application command**, a **Palette command** or a menu operation such as *Quit*.
 _Avoid_: accelerator, keybinding, hotkey
 
 **Application menu**:
@@ -68,8 +72,16 @@ The application's top-level menus: the operating system's menu bar on macOS, and
 _Avoid_: main menu
 
 **Header**:
-The horizontal row below the **Menu bar** while a **Project** is open: the Dashboard, C4 and Documentation page tabs on the left, with Documentation shown when the **Project** has documentation sections, **Project document**s, workspace ADRs or **Project ADR**s, and the loaded **Workspace**'s name (or the **Project**'s directory name when no workspace is loaded), the overview button and the theme toggle on the right.
+The horizontal row below the **Menu bar** while a **Project** is open: the Dashboard, C4 and Documentation page tabs on the left, followed by a **Closable tab** for each open document, with Documentation shown when the **Project** has documentation sections, **Project document**s, workspace ADRs or **Project ADR**s, and the loaded **Workspace**'s name (or the **Project**'s directory name when no workspace is loaded), the overview button and the theme toggle on the right.
 _Avoid_: toolbar, app bar, navbar
+
+**Closable tab**:
+A **Header** tab that displays one document — a documentation section, **Project document**, workspace ADR or **Project ADR** — without the Documentation sidebar, and carries a close button. Each **Project** remembers its open closable tabs, their order and any default closable tab the reader closed; root `README.md` and `GLOSSARY.md` **Project document**s open in closable tabs by default. A workspace document's closable tab belongs to its **Workspace file** and loads that workspace file again when activated.
+_Avoid_: document tab, pinned tab, closable document tab
+
+**Sticky entry**:
+A **Recently visited** row for a document that is in a **Closable tab**. It is recorded once when the document enters a tab, appears highlighted above the ordinary rows in closable-tab order, never moves or duplicates on later visits, opens its **Closable tab** when selected, and returns to its ordinary place in the history when the tab closes.
+_Avoid_: pinned entry, pinned history entry
 
 **File menu**:
 The **Menu bar**'s menu for project commands: *Open directory*, **Quick open**, the **Recent menu**, *Save layout*, *Discard changes* and, on Linux, *Quit*. On macOS *Quit* sits in the **Application menu**.
@@ -305,7 +317,7 @@ What the Documentation sidebar's top pane currently covers: either a **Workspace
 _Avoid_: documentation scope (that is the model scope), folder filter, docs tree, workspace collection
 
 **Recently visited**:
-The Documentation sidebar's bottom pane, listing the documents the reader opened in the current **Project**, newest first, deduplicated and pruned when a document disappears: documentation sections, **Project document**s, workspace ADRs and **Project ADR**s together. Each row shows the title with its workspace documentation scope or project path, and reopening it loads or selects the matching **Documentation location** and document. Each **Project** has its own list.
+The Documentation sidebar's bottom pane, listing the documents the reader opened in the current **Project**, newest first, deduplicated and pruned when a document disappears: documentation sections, **Project document**s, workspace ADRs and **Project ADR**s together, with a **Sticky entry** above the ordinary rows for each document in a **Closable tab**. Each row shows the title with its workspace documentation scope or project path. Reopening an ordinary row loads or selects the matching **Documentation location** and document; reopening a sticky entry opens its **Closable tab**. Each **Project** has its own list.
 _Avoid_: global history (it is per **Project**), recent files (those are menu entries)
 
 **ADR**:

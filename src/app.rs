@@ -22,6 +22,7 @@ use ely_gpui_component::{
     overlays::Dialog,
     primitives::{
         Backdrop, Divider, FocusRing, FocusScope, Icon, IconName, Image as ElyImage, Severity,
+        Tooltip,
     },
     theme::{
         ActiveTheme, ControlSize, Elevation, IconSize, Mode, Radius, TextSize, Theme as ElyTheme,
@@ -41,16 +42,16 @@ use gpui::{
 
 use crate::{
     command::{
-        ApplicationCommand, COMMAND_PALETTE_SHORTCUT, OPEN_DIRECTORY_SHORTCUT, QUICK_OPEN_SHORTCUT,
-        QUIT_SHORTCUT, filter_commands,
+        ApplicationCommand, CLOSE_TAB_SHORTCUT, COMMAND_PALETTE_SHORTCUT, OPEN_DIRECTORY_SHORTCUT,
+        PaletteCommand, PaletteEntry, QUICK_OPEN_SHORTCUT, QUIT_SHORTCUT, filter_commands,
     },
     diagram::{self, AlignKind, DistributeKind},
     document,
     menu::{self, MenuEntry, MenuPlatform},
     model::{Decision, DocSection, ElementKind, LoadedWorkspace, ResolvedView, ViewType},
     project::{
-        self, DocumentationSplit, RecentDocuments, RecentProjects, RecentWorkspaces,
-        VisitedDocument, WorkspaceKind,
+        self, CLOSABLE_TAB_DEFAULTS, ClosableTabs, DocumentationSplit, RecentDocuments,
+        RecentProjects, RecentWorkspaces, VisitedDocument, WorkspaceKind,
     },
     project_index::{
         self, Fingerprint, ProjectFileKind, ProjectIndex, ProjectSnapshot, QuickOpenItem,
@@ -64,6 +65,7 @@ actions!(
         OpenDirectory,
         ToggleCommandPalette,
         ToggleQuickOpen,
+        CloseTab,
         Quit,
         ShowAbout
     ]
@@ -96,6 +98,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(OPEN_DIRECTORY_SHORTCUT, OpenDirectory, None),
         KeyBinding::new(COMMAND_PALETTE_SHORTCUT, ToggleCommandPalette, None),
         KeyBinding::new(QUICK_OPEN_SHORTCUT, ToggleQuickOpen, None),
+        KeyBinding::new(CLOSE_TAB_SHORTCUT, CloseTab, None),
         KeyBinding::new(QUIT_SHORTCUT, Quit, None),
     ]);
 }
@@ -123,12 +126,13 @@ enum WorkspaceLoadTarget {
     StartupAdrs,
 }
 
-/// The three reader pages.
+/// The reader pages, including the active closable tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppPage {
     Dashboard,
     Diagrams,
     Documentation,
+    ClosableTab,
 }
 
 impl AppPage {
@@ -137,6 +141,7 @@ impl AppPage {
             Self::Dashboard => "dashboard",
             Self::Diagrams => "diagrams",
             Self::Documentation => "docs",
+            Self::ClosableTab => "tab",
         }
     }
 }
@@ -186,6 +191,8 @@ pub struct RepoticsApp {
     recent_projects: RecentProjects,
     recent_workspaces: RecentWorkspaces,
     recent_documents: RecentDocuments,
+    closable_tabs: ClosableTabs,
+    active_closable_tab: Option<VisitedDocument>,
     page: AppPage,
     dark: bool,
     current_view: Option<String>,
@@ -301,6 +308,8 @@ impl RepoticsApp {
             recent_projects: RecentProjects::open(),
             recent_workspaces: RecentWorkspaces::open(),
             recent_documents: RecentDocuments::open(),
+            closable_tabs: ClosableTabs::open(),
+            active_closable_tab: None,
             page: AppPage::Dashboard,
             dark,
             current_view: None,
@@ -420,7 +429,7 @@ impl RepoticsApp {
             Some(StartupPage::Documentation | StartupPage::Adrs)
         ) && self.project_snapshot.files.is_empty()
         {
-            self.project_snapshot = project_index::scan_project_snapshot(&project_dir);
+            self.apply_snapshot(project_index::scan_project_snapshot(&project_dir), cx);
         }
         let explicit_path = match explicit {
             Some(given) => match project::resolve_explicit_workspace(&project_dir, &given) {
@@ -479,6 +488,7 @@ impl RepoticsApp {
         if !requested_docs || !self.has_reader_documents() {
             return;
         }
+        self.active_closable_tab = None;
         self.page = AppPage::Documentation;
         let first_project_adr = self
             .project_snapshot
@@ -512,6 +522,7 @@ impl RepoticsApp {
         self.dirty.store(false, Ordering::Relaxed);
         self.selected_document = None;
         self.document_location = None;
+        self.active_closable_tab = None;
         self.decision_filter = None;
         self.doc_toc_open = false;
         self.doc_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -566,6 +577,7 @@ impl RepoticsApp {
         self.dirty.store(false, Ordering::Relaxed);
         self.selected_document = None;
         self.document_location = None;
+        self.active_closable_tab = None;
         self.decision_filter = None;
         self.doc_toc_open = false;
         self.page = AppPage::Dashboard;
@@ -674,8 +686,9 @@ impl RepoticsApp {
                 self.doc_sections = cx.new(|_| Sections::new(scroll));
                 self.index_loaded_workspace(&path, &workspace, cx);
                 self.workspace = Some(workspace);
-                self.page = page;
+                self.sync_closable_tabs();
                 self.prune_recent_documents();
+                self.page = page;
                 if page == AppPage::Documentation {
                     self.reconcile_documentation_state(cx);
                 }
@@ -719,6 +732,7 @@ impl RepoticsApp {
             project_index::merge_session_objects(&mut snapshot, &project, &self.session_workspaces);
         }
         self.project_snapshot = snapshot;
+        self.sync_closable_tabs();
         self.prune_recent_documents();
         if self.page == AppPage::Documentation {
             self.reconcile_documentation_state(cx);
@@ -1350,6 +1364,16 @@ impl RepoticsApp {
         self.invoke_menu_command(action.command, window, cx);
     }
 
+    fn close_tab_action(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_open || self.quick_open_open || self.about_open || self.overview_open {
+            return;
+        }
+        if !self.is_palette_command_available(PaletteCommand::CloseTab) {
+            return;
+        }
+        self.run_palette_command(PaletteCommand::CloseTab, window, cx);
+    }
+
     fn quit_action(&mut self, _: &Quit, _window: &mut Window, cx: &mut Context<Self>) {
         self.quit_application(cx);
     }
@@ -1452,13 +1476,39 @@ impl RepoticsApp {
         }
     }
 
-    fn palette_commands(&self, query: &str) -> Vec<ApplicationCommand> {
+    fn palette_commands(&self, query: &str) -> Vec<PaletteEntry> {
         filter_commands(
             ApplicationCommand::ALL
                 .into_iter()
-                .filter(|command| self.is_application_command_available(*command)),
+                .filter(|command| self.is_application_command_available(*command))
+                .map(PaletteEntry::Application)
+                .chain(
+                    PaletteCommand::ALL
+                        .into_iter()
+                        .filter(|command| self.is_palette_command_available(*command))
+                        .map(PaletteEntry::Palette),
+                ),
             query,
         )
+    }
+
+    fn is_palette_command_available(&self, command: PaletteCommand) -> bool {
+        match command {
+            PaletteCommand::CloseTab => self.is_visiting_closable_tab(),
+        }
+    }
+
+    fn run_palette_command(
+        &mut self,
+        command: PaletteCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            PaletteCommand::CloseTab => self.close_active_closable_tab(window, cx),
+        }
+        self.sync_menus(cx);
+        cx.notify();
     }
 
     fn move_palette_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -1510,13 +1560,13 @@ impl RepoticsApp {
             .get(self.palette_selected)
             .copied();
         if let Some(command) = command {
-            self.invoke_application_command_from_palette(command, window, cx);
+            self.invoke_palette_entry_from_palette(command, window, cx);
         }
     }
 
-    fn invoke_application_command_from_palette(
+    fn invoke_palette_entry_from_palette(
         &mut self,
-        command: ApplicationCommand,
+        entry: PaletteEntry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1524,9 +1574,20 @@ impl RepoticsApp {
             return;
         }
         self.close_command_palette(window, cx);
-        if self.is_application_command_available(command) {
-            self.run_application_command(command, window, cx);
+        match entry {
+            PaletteEntry::Application(command) => {
+                if self.is_application_command_available(command) {
+                    self.run_application_command(command, window, cx);
+                }
+            }
+            PaletteEntry::Palette(command) => {
+                if self.is_palette_command_available(command) {
+                    self.run_palette_command(command, window, cx);
+                }
+            }
         }
+        self.sync_menus(cx);
+        cx.notify();
     }
 
     fn command_palette_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1547,7 +1608,7 @@ impl RepoticsApp {
                         let view = view.clone();
                         move |_, window, cx| {
                             view.update(cx, |this, cx| {
-                                this.invoke_application_command_from_palette(command, window, cx);
+                                this.invoke_palette_entry_from_palette(command, window, cx);
                             })
                             .ok();
                         }
@@ -1797,7 +1858,7 @@ impl RepoticsApp {
             return;
         }
         let requested_page = match self.page {
-            AppPage::Documentation => Some(StartupPage::Documentation),
+            AppPage::Documentation | AppPage::ClosableTab => Some(StartupPage::Documentation),
             AppPage::Diagrams => Some(StartupPage::Diagrams),
             AppPage::Dashboard => None,
         };
@@ -2377,6 +2438,7 @@ impl RepoticsApp {
             AppPage::Dashboard => true,
             AppPage::Diagrams => self.workspace.is_some(),
             AppPage::Documentation => self.has_reader_documents(),
+            AppPage::ClosableTab => false,
         };
         if !available {
             return;
@@ -2394,6 +2456,7 @@ impl RepoticsApp {
         }
         self.edit_mode = false;
         self.dirty.store(false, Ordering::Relaxed);
+        self.active_closable_tab = None;
         self.page = page;
         if page == AppPage::Documentation {
             self.reconcile_documentation_state(cx);
@@ -2420,6 +2483,7 @@ impl RepoticsApp {
         }
         self.edit_mode = false;
         self.dirty.store(false, Ordering::Relaxed);
+        self.active_closable_tab = None;
         self.page = AppPage::Documentation;
         true
     }
@@ -2572,15 +2636,13 @@ impl RepoticsApp {
             .unwrap_or_default()
     }
 
-    fn record_current_document(&mut self) {
-        if self.page != AppPage::Documentation {
-            return;
-        }
-        let Some(project) = self.project_dir.clone() else {
-            return;
-        };
-        let document = match &self.selected_document {
-            Some(SelectedDocument::WorkspaceSection(key)) => {
+    fn visited_document_for_selected(
+        &self,
+        selected: &SelectedDocument,
+    ) -> Option<VisitedDocument> {
+        let project = self.project_dir.as_ref()?;
+        match selected {
+            SelectedDocument::WorkspaceSection(key) => {
                 self.workspace.as_ref().and_then(|workspace| {
                     workspace
                         .sections
@@ -2588,7 +2650,7 @@ impl RepoticsApp {
                         .find(|section| &section.key == key)
                         .map(|section| {
                             VisitedDocument::workspace(
-                                project_index::path_key(&project, &workspace.path),
+                                project_index::path_key(project, &workspace.path),
                                 key.clone(),
                                 section.title.clone(),
                                 section.scope_label.clone(),
@@ -2596,39 +2658,246 @@ impl RepoticsApp {
                         })
                 })
             }
-            Some(SelectedDocument::WorkspaceAdr(key)) => {
-                self.workspace.as_ref().and_then(|workspace| {
-                    workspace
-                        .decisions
-                        .iter()
-                        .find(|decision| &decision.key == key)
-                        .map(|decision| {
-                            VisitedDocument::workspace_adr(
-                                project_index::path_key(&project, &workspace.path),
-                                key.clone(),
-                                decision.title.clone(),
-                                decision.scope_label.clone(),
-                            )
-                        })
-                })
-            }
-            Some(SelectedDocument::ProjectDocument(path)) => self
+            SelectedDocument::WorkspaceAdr(key) => self.workspace.as_ref().and_then(|workspace| {
+                workspace
+                    .decisions
+                    .iter()
+                    .find(|decision| &decision.key == key)
+                    .map(|decision| {
+                        VisitedDocument::workspace_adr(
+                            project_index::path_key(project, &workspace.path),
+                            key.clone(),
+                            decision.title.clone(),
+                            decision.scope_label.clone(),
+                        )
+                    })
+            }),
+            SelectedDocument::ProjectDocument(path) => self
                 .project_snapshot
                 .file(path)
                 .filter(|file| file.kind == ProjectFileKind::Document)
                 .map(|file| VisitedDocument::project(path.clone(), file.title.clone())),
-            Some(SelectedDocument::ProjectAdr(path)) => self
+            SelectedDocument::ProjectAdr(path) => self
                 .project_snapshot
                 .file(path)
                 .filter(|file| file.kind == ProjectFileKind::Adr)
                 .map(|file| VisitedDocument::project(path.clone(), file.title.clone())),
-            None => None,
-        };
-        let Some(document) = document else {
+        }
+    }
+
+    fn selected_document_for_tab(&self, tab: &VisitedDocument) -> Option<SelectedDocument> {
+        let project = self.project_dir.as_ref()?;
+        match tab {
+            VisitedDocument::Workspace { workspace, key, .. } => {
+                let loaded = self.workspace.as_ref()?;
+                if project_index::path_key(project, &loaded.path) != workspace.as_str() {
+                    return None;
+                }
+                loaded
+                    .sections
+                    .iter()
+                    .any(|section| &section.key == key)
+                    .then(|| SelectedDocument::WorkspaceSection(key.clone()))
+            }
+            VisitedDocument::WorkspaceAdr { workspace, key, .. } => {
+                let loaded = self.workspace.as_ref()?;
+                if project_index::path_key(project, &loaded.path) != workspace.as_str() {
+                    return None;
+                }
+                loaded
+                    .decisions
+                    .iter()
+                    .any(|decision| &decision.key == key)
+                    .then(|| SelectedDocument::WorkspaceAdr(key.clone()))
+            }
+            VisitedDocument::Project { path, .. } => {
+                self.project_snapshot
+                    .file(path)
+                    .and_then(|file| match file.kind {
+                        ProjectFileKind::Document => {
+                            Some(SelectedDocument::ProjectDocument(path.clone()))
+                        }
+                        ProjectFileKind::Adr => Some(SelectedDocument::ProjectAdr(path.clone())),
+                        _ => None,
+                    })
+            }
+        }
+    }
+
+    fn record_current_document(&mut self) {
+        if self.page != AppPage::Documentation {
+            return;
+        }
+        let Some(project) = self.project_dir.clone() else {
             return;
         };
-        if let Err(error) = self.recent_documents.record(&project, document) {
+        let Some(selected) = self.selected_document.clone() else {
+            return;
+        };
+        let Some(document) = self.visited_document_for_selected(&selected) else {
+            return;
+        };
+        let tabs = self.closable_tabs.tabs(&project).to_vec();
+        if tabs.iter().any(|tab| tab.same_target(&document)) {
+            return;
+        }
+        if let Err(error) = self
+            .recent_documents
+            .record_preserving(&project, document, &tabs)
+        {
             log::warn!("Could not record visited document: {error:#}");
+        }
+    }
+
+    fn sync_closable_tabs(&mut self) {
+        let Some(project) = self.project_dir.clone() else {
+            return;
+        };
+        let old_tabs = self.closable_tabs.tabs(&project).to_vec();
+        let old_closed = self.closable_tabs.closed_defaults(&project).to_vec();
+        let mut tabs = old_tabs.clone();
+        tabs.retain(|tab| match tab {
+            VisitedDocument::Project { path, .. } => {
+                project_index::key_path(&project, path).is_file()
+            }
+            VisitedDocument::Workspace { workspace, key, .. } => {
+                let path = project_index::key_path(&project, workspace);
+                if !path.is_file() {
+                    return false;
+                }
+                if let Some(loaded) = self.workspace.as_ref()
+                    && project_index::path_key(&project, &loaded.path) == workspace.as_str()
+                {
+                    loaded.sections.iter().any(|section| section.key == *key)
+                } else {
+                    true
+                }
+            }
+            VisitedDocument::WorkspaceAdr { workspace, key, .. } => {
+                let path = project_index::key_path(&project, workspace);
+                if !path.is_file() {
+                    return false;
+                }
+                if let Some(loaded) = self.workspace.as_ref()
+                    && project_index::path_key(&project, &loaded.path) == workspace.as_str()
+                {
+                    loaded.decisions.iter().any(|decision| decision.key == *key)
+                } else {
+                    true
+                }
+            }
+        });
+        for tab in &mut tabs {
+            match tab {
+                VisitedDocument::Project { path, title } => {
+                    if let Some(file) = self.project_snapshot.file(path) {
+                        let resolved = if file.title.trim().is_empty() {
+                            path.clone()
+                        } else {
+                            file.title.clone()
+                        };
+                        if *title != resolved {
+                            *title = resolved;
+                        }
+                    }
+                }
+                VisitedDocument::Workspace {
+                    workspace,
+                    key,
+                    title,
+                    scope,
+                } => {
+                    if let Some(loaded) = self.workspace.as_ref()
+                        && project_index::path_key(&project, &loaded.path) == workspace.as_str()
+                        && let Some(section) =
+                            loaded.sections.iter().find(|section| &section.key == key)
+                    {
+                        if *title != section.title {
+                            *title = section.title.clone();
+                        }
+                        if *scope != section.scope_label {
+                            *scope = section.scope_label.clone();
+                        }
+                    }
+                }
+                VisitedDocument::WorkspaceAdr {
+                    workspace,
+                    key,
+                    title,
+                    scope,
+                } => {
+                    if let Some(loaded) = self.workspace.as_ref()
+                        && project_index::path_key(&project, &loaded.path) == workspace.as_str()
+                        && let Some(decision) = loaded
+                            .decisions
+                            .iter()
+                            .find(|decision| &decision.key == key)
+                    {
+                        if *title != decision.title {
+                            *title = decision.title.clone();
+                        }
+                        if *scope != decision.scope_label {
+                            *scope = decision.scope_label.clone();
+                        }
+                    }
+                }
+            }
+        }
+        let (tabs, closed) = project::sync_default_closable_tabs(
+            tabs,
+            old_closed.clone(),
+            |path| {
+                if !project.join(path).is_file() {
+                    return false;
+                }
+                if self.project_snapshot.files.is_empty() {
+                    true
+                } else {
+                    self.project_snapshot
+                        .file(path)
+                        .is_some_and(|file| file.kind == ProjectFileKind::Document)
+                }
+            },
+            |path| {
+                self.project_snapshot
+                    .file(path)
+                    .map(|file| file.title.clone())
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| path.to_string())
+            },
+        );
+        if tabs != old_tabs || closed != old_closed {
+            if let Err(error) =
+                self.closable_tabs
+                    .replace_project(&project, tabs.clone(), closed.clone())
+            {
+                log::warn!("Could not persist closable tabs: {error:#}");
+            }
+        }
+        for tab in &tabs {
+            if let Err(error) = self
+                .recent_documents
+                .ensure_sticky_entry(&project, tab.clone())
+            {
+                log::warn!("Could not record sticky document entry: {error:#}");
+            }
+        }
+        if let Err(error) = self.recent_documents.limit_ordinary(&project, &tabs) {
+            log::warn!("Could not trim recently visited documents: {error:#}");
+        }
+        if self.page == AppPage::ClosableTab {
+            let still_open = self
+                .active_closable_tab
+                .as_ref()
+                .is_some_and(|active| tabs.iter().any(|tab| tab.same_target(active)));
+            if !still_open {
+                self.active_closable_tab = None;
+                self.page = if self.has_reader_documents() {
+                    AppPage::Documentation
+                } else {
+                    AppPage::Dashboard
+                };
+            }
         }
     }
 
@@ -2657,36 +2926,39 @@ impl RepoticsApp {
                     .collect::<HashSet<_>>(),
             )
         });
-        if let Err(error) =
-            self.recent_documents
-                .retain_for_project(&project, |entry| match entry {
-                    VisitedDocument::Project { path, .. } => project_files.contains(path),
-                    VisitedDocument::Workspace { workspace, key, .. } => {
-                        let path = project_index::key_path(&project, workspace);
-                        if !path.is_file() {
-                            return false;
-                        }
-                        if let Some((loaded_path, section_keys, _)) = &loaded_workspace
-                            && loaded_path == workspace
-                        {
-                            return section_keys.contains(key);
-                        }
-                        true
+        let sticky_tabs = self.closable_tabs.tabs(&project).to_vec();
+        if let Err(error) = self.recent_documents.retain_for_project(&project, |entry| {
+            if sticky_tabs.iter().any(|tab| tab.same_target(entry)) {
+                return true;
+            }
+            match entry {
+                VisitedDocument::Project { path, .. } => project_files.contains(path),
+                VisitedDocument::Workspace { workspace, key, .. } => {
+                    let path = project_index::key_path(&project, workspace);
+                    if !path.is_file() {
+                        return false;
                     }
-                    VisitedDocument::WorkspaceAdr { workspace, key, .. } => {
-                        let path = project_index::key_path(&project, workspace);
-                        if !path.is_file() {
-                            return false;
-                        }
-                        if let Some((loaded_path, _, adr_keys)) = &loaded_workspace
-                            && loaded_path == workspace
-                        {
-                            return adr_keys.contains(key);
-                        }
-                        true
+                    if let Some((loaded_path, section_keys, _)) = &loaded_workspace
+                        && loaded_path == workspace
+                    {
+                        return section_keys.contains(key);
                     }
-                })
-        {
+                    true
+                }
+                VisitedDocument::WorkspaceAdr { workspace, key, .. } => {
+                    let path = project_index::key_path(&project, workspace);
+                    if !path.is_file() {
+                        return false;
+                    }
+                    if let Some((loaded_path, _, adr_keys)) = &loaded_workspace
+                        && loaded_path == workspace
+                    {
+                        return adr_keys.contains(key);
+                    }
+                    true
+                }
+            }
+        }) {
             log::warn!("Could not prune visited documents: {error:#}");
         }
     }
@@ -2823,6 +3095,292 @@ impl RepoticsApp {
             self.reset_doc_scroll(cx);
         }
         self.record_current_document();
+    }
+
+    fn apply_selected_document(&mut self, selected: SelectedDocument, cx: &mut Context<Self>) {
+        let previous = self.selected_document.clone();
+        let location = match &selected {
+            SelectedDocument::WorkspaceSection(_) => {
+                self.project_dir.as_deref().and_then(|project| {
+                    self.workspace.as_ref().map(|workspace| {
+                        DocumentLocation::WorkspaceFile(workspace_file_label(
+                            project,
+                            &workspace.path,
+                        ))
+                    })
+                })
+            }
+            SelectedDocument::WorkspaceAdr(_) => self.project_dir.as_deref().and_then(|project| {
+                self.workspace.as_ref().map(|workspace| {
+                    DocumentLocation::WorkspaceAdrs(workspace_file_label(project, &workspace.path))
+                })
+            }),
+            SelectedDocument::ProjectDocument(path) | SelectedDocument::ProjectAdr(path) => Some(
+                DocumentLocation::ProjectFolder(self.project_folder_for(path)),
+            ),
+        };
+        self.selected_document = Some(selected);
+        if let Some(location) = location {
+            self.document_location = Some(location);
+        }
+        if self.selected_document != previous {
+            self.reset_doc_scroll(cx);
+        }
+    }
+
+    fn ensure_closable_tab(&mut self, tab: &VisitedDocument) {
+        let Some(project) = self.project_dir.clone() else {
+            return;
+        };
+        if self
+            .closable_tabs
+            .tabs(&project)
+            .iter()
+            .any(|existing| existing.same_target(tab))
+        {
+            return;
+        }
+        if let Err(error) = self.closable_tabs.add_tab(&project, tab.clone()) {
+            log::warn!("Could not persist closable tab: {error:#}");
+            return;
+        }
+        if let Err(error) = self
+            .recent_documents
+            .ensure_sticky_entry(&project, tab.clone())
+        {
+            log::warn!("Could not record sticky document entry: {error:#}");
+        }
+    }
+
+    fn open_document_in_closable_tab(
+        &mut self,
+        selected: SelectedDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(target) = self.visited_document_for_selected(&selected) else {
+            return;
+        };
+        self.ensure_closable_tab(&target);
+        self.activate_closable_tab(target, window, cx);
+    }
+
+    fn discard_invalid_closable_tab(&mut self, target: &VisitedDocument, cx: &mut Context<Self>) {
+        let Some(project) = self.project_dir.clone() else {
+            return;
+        };
+        let was_active = self.page == AppPage::ClosableTab
+            && self
+                .active_closable_tab
+                .as_ref()
+                .is_some_and(|active| active.same_target(target));
+        if let Err(error) = self.closable_tabs.close_tab(&project, target, None) {
+            log::warn!("Could not remove invalid closable tab: {error:#}");
+        }
+        let tabs = self.closable_tabs.tabs(&project).to_vec();
+        if let Err(error) = self.recent_documents.limit_ordinary(&project, &tabs) {
+            log::warn!("Could not trim recently visited documents: {error:#}");
+        }
+        self.prune_recent_documents();
+        if was_active {
+            self.active_closable_tab = None;
+            self.page = if self.has_reader_documents() {
+                AppPage::Documentation
+            } else {
+                AppPage::Dashboard
+            };
+            if self.page == AppPage::Documentation {
+                self.reconcile_documentation_state(cx);
+            }
+        }
+        self.notify("Document no longer exists", Severity::Warning, cx);
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn activate_closable_tab(
+        &mut self,
+        target: VisitedDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project_dir.clone() else {
+            return;
+        };
+        if !self
+            .closable_tabs
+            .tabs(&project)
+            .iter()
+            .any(|tab| tab.same_target(&target))
+        {
+            return;
+        }
+        if self.edit_mode && self.dirty.load(Ordering::Relaxed) {
+            self.notify(
+                "Save or discard layout changes before leaving the diagram.",
+                Severity::Warning,
+                cx,
+            );
+            return;
+        }
+        if self.doc_toc_open {
+            self.close_doc_toc_popup(window, cx);
+        }
+        match &target {
+            VisitedDocument::Workspace { workspace, key, .. } => {
+                let path = project_index::key_path(&project, workspace);
+                if !path.is_file() {
+                    self.discard_invalid_closable_tab(&target, cx);
+                    return;
+                }
+                let is_current = self.selected_workspace.as_deref() == Some(path.as_path())
+                    && self.workspace.is_some();
+                if !is_current {
+                    self.load_selected_workspace_to(
+                        path,
+                        Some(StartupPage::Documentation),
+                        None,
+                        false,
+                        WorkspaceLoadTarget::Documentation(Some(key.clone())),
+                        window,
+                        cx,
+                    );
+                    if self.load_error.is_some() {
+                        return;
+                    }
+                }
+                if self.selected_document_for_tab(&target).is_none() {
+                    self.discard_invalid_closable_tab(&target, cx);
+                    return;
+                }
+            }
+            VisitedDocument::WorkspaceAdr { workspace, key, .. } => {
+                let path = project_index::key_path(&project, workspace);
+                if !path.is_file() {
+                    self.discard_invalid_closable_tab(&target, cx);
+                    return;
+                }
+                let is_current = self.selected_workspace.as_deref() == Some(path.as_path())
+                    && self.workspace.is_some();
+                if !is_current {
+                    self.load_selected_workspace_to(
+                        path,
+                        Some(StartupPage::Documentation),
+                        None,
+                        false,
+                        WorkspaceLoadTarget::Adrs(Some(key.clone())),
+                        window,
+                        cx,
+                    );
+                    if self.load_error.is_some() {
+                        return;
+                    }
+                }
+                if self.selected_document_for_tab(&target).is_none() {
+                    self.discard_invalid_closable_tab(&target, cx);
+                    return;
+                }
+                self.decision_filter = None;
+            }
+            VisitedDocument::Project { path, .. } => {
+                let exists = project_index::key_path(&project, path).is_file()
+                    && self.project_snapshot.file(path).is_some_and(|file| {
+                        matches!(file.kind, ProjectFileKind::Document | ProjectFileKind::Adr)
+                    });
+                if !exists {
+                    self.discard_invalid_closable_tab(&target, cx);
+                    return;
+                }
+            }
+        }
+        let Some(selected) = self.selected_document_for_tab(&target) else {
+            self.discard_invalid_closable_tab(&target, cx);
+            return;
+        };
+        self.apply_selected_document(selected, cx);
+        self.edit_mode = false;
+        self.dirty.store(false, Ordering::Relaxed);
+        self.active_closable_tab = Some(target);
+        self.page = AppPage::ClosableTab;
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn is_visiting_closable_tab(&self) -> bool {
+        if self.page != AppPage::ClosableTab {
+            return false;
+        }
+        let Some(project) = self.project_dir.as_deref() else {
+            return false;
+        };
+        let Some(active) = self.active_closable_tab.as_ref() else {
+            return false;
+        };
+        self.closable_tabs
+            .tabs(project)
+            .iter()
+            .any(|tab| tab.same_target(active))
+    }
+
+    fn close_active_closable_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(active) = self.active_closable_tab.clone() else {
+            return;
+        };
+        self.close_closable_tab(&active, window, cx);
+    }
+
+    fn close_closable_tab(
+        &mut self,
+        target: &VisitedDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(project) = self.project_dir.clone() else {
+            return;
+        };
+        if !self
+            .closable_tabs
+            .tabs(&project)
+            .iter()
+            .any(|tab| tab.same_target(target))
+        {
+            return;
+        }
+        let active = self.page == AppPage::ClosableTab
+            && self
+                .active_closable_tab
+                .as_ref()
+                .is_some_and(|active| active.same_target(target));
+        let closed_default = match target {
+            VisitedDocument::Project { path, .. }
+                if CLOSABLE_TAB_DEFAULTS.contains(&path.as_str()) =>
+            {
+                Some(path.clone())
+            }
+            _ => None,
+        };
+        if let Err(error) = self
+            .closable_tabs
+            .close_tab(&project, target, closed_default)
+        {
+            log::warn!("Could not persist closable tab close: {error:#}");
+        }
+        let tabs = self.closable_tabs.tabs(&project).to_vec();
+        if let Err(error) = self.recent_documents.limit_ordinary(&project, &tabs) {
+            log::warn!("Could not trim recently visited documents: {error:#}");
+        }
+        if active {
+            if self.doc_toc_open {
+                self.close_doc_toc_popup(window, cx);
+            }
+            self.active_closable_tab = None;
+            if let Some(selected) = self.selected_document_for_tab(target) {
+                self.apply_selected_document(selected, cx);
+            }
+            self.page = AppPage::Documentation;
+        }
+        self.sync_menus(cx);
+        cx.notify();
     }
 
     fn show_workspace_document(&mut self, key: String, cx: &mut Context<Self>) {
@@ -2979,6 +3537,7 @@ impl RepoticsApp {
                     _ => sections.first().map(|section| section.key.clone()),
                 };
                 let previous_document = self.selected_document.clone();
+                self.active_closable_tab = None;
                 self.page = AppPage::Documentation;
                 self.document_location = Some(DocumentLocation::WorkspaceFile(label));
                 self.selected_document = selected_key.map(SelectedDocument::WorkspaceSection);
@@ -3025,6 +3584,7 @@ impl RepoticsApp {
                     _ => visible.first().map(|decision| decision.key.clone()),
                 };
                 let previous_document = self.selected_document.clone();
+                self.active_closable_tab = None;
                 self.page = AppPage::Documentation;
                 self.document_location = Some(DocumentLocation::WorkspaceAdrs(label));
                 self.selected_document = selected_key.map(SelectedDocument::WorkspaceAdr);
@@ -3056,6 +3616,7 @@ impl RepoticsApp {
                     };
                     self.selected_document = Some(project_document_selection(first));
                 }
+                self.active_closable_tab = None;
                 self.page = AppPage::Documentation;
                 self.document_location = Some(DocumentLocation::ProjectFolder(folder));
                 if self.selected_document != previous_document {
@@ -3496,7 +4057,7 @@ impl RepoticsApp {
 
     fn find_decision(&self, number: &str) -> Option<&Decision> {
         let workspace = self.workspace.as_ref()?;
-        if self.page == AppPage::Documentation
+        if matches!(self.page, AppPage::Documentation | AppPage::ClosableTab)
             && let Some(SelectedDocument::WorkspaceAdr(key)) = &self.selected_document
             && let Some(current) = workspace
                 .decisions
@@ -3571,11 +4132,109 @@ impl RepoticsApp {
         }
     }
 
+    fn closable_tab_labels(&self, project: &Path) -> Vec<(VisitedDocument, String, String)> {
+        let mut items: Vec<(VisitedDocument, String, String, bool)> = Vec::new();
+        for tab in self.closable_tabs.tabs(project) {
+            match tab {
+                VisitedDocument::Project { path, .. } => {
+                    let name = Path::new(path)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .filter(|name| !name.is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| path.clone());
+                    items.push((tab.clone(), name, path.clone(), true));
+                }
+                VisitedDocument::Workspace {
+                    workspace,
+                    key,
+                    title,
+                    scope,
+                } => {
+                    let resolved = self
+                        .workspace
+                        .as_ref()
+                        .filter(|loaded| {
+                            project_index::path_key(project, &loaded.path) == workspace.as_str()
+                        })
+                        .and_then(|loaded| {
+                            loaded
+                                .sections
+                                .iter()
+                                .find(|section| &section.key == key)
+                                .map(|section| (section.title.clone(), section.scope_label.clone()))
+                        })
+                        .unwrap_or_else(|| (title.clone(), scope.clone()));
+                    let tooltip = if resolved.1.trim().is_empty() {
+                        workspace.clone()
+                    } else {
+                        format!("{} · {}", resolved.1, workspace)
+                    };
+                    items.push((tab.clone(), resolved.0, tooltip, false));
+                }
+                VisitedDocument::WorkspaceAdr {
+                    workspace,
+                    key,
+                    title,
+                    scope,
+                } => {
+                    let resolved = self
+                        .workspace
+                        .as_ref()
+                        .filter(|loaded| {
+                            project_index::path_key(project, &loaded.path) == workspace.as_str()
+                        })
+                        .and_then(|loaded| {
+                            loaded
+                                .decisions
+                                .iter()
+                                .find(|decision| &decision.key == key)
+                                .map(|decision| {
+                                    (decision.title.clone(), decision.scope_label.clone())
+                                })
+                        })
+                        .unwrap_or_else(|| (title.clone(), scope.clone()));
+                    let tooltip = if resolved.1.trim().is_empty() {
+                        workspace.clone()
+                    } else {
+                        format!("{} · {}", resolved.1, workspace)
+                    };
+                    items.push((tab.clone(), resolved.0, tooltip, false));
+                }
+            }
+        }
+        let labels: Vec<String> = items.iter().map(|item| item.1.clone()).collect();
+        items
+            .into_iter()
+            .map(|(tab, label, tooltip, is_project)| {
+                let display = if is_project
+                    && labels
+                        .iter()
+                        .filter(|candidate| **candidate == label)
+                        .count()
+                        > 1
+                {
+                    match &tab {
+                        VisitedDocument::Project { path, .. } => path.clone(),
+                        _ => label,
+                    }
+                } else {
+                    label
+                };
+                (tab, display, tooltip)
+            })
+            .collect()
+    }
+
     fn header(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let colors = theme.colors.clone();
         let has_docs = self.has_reader_documents();
-        let active_slug = self.page.slug();
+        let active_slug = if self.page == AppPage::ClosableTab {
+            ""
+        } else {
+            self.page.slug()
+        };
         let mut tab_entries: Vec<(&'static str, ApplicationCommand)> =
             vec![("dashboard", ApplicationCommand::Dashboard)];
         if self.workspace.is_some() {
@@ -3584,7 +4243,7 @@ impl RepoticsApp {
         if has_docs {
             tab_entries.push(("docs", ApplicationCommand::Documentation));
         }
-        let tab_items: Vec<AnyElement> = tab_entries
+        let mut tab_items: Vec<AnyElement> = tab_entries
             .into_iter()
             .enumerate()
             .map(|(index, (slug, command))| {
@@ -3633,13 +4292,105 @@ impl RepoticsApp {
                     .into_any_element()
             })
             .collect();
+        if let Some(project) = self.project_dir.as_deref() {
+            for (index, (tab, label, tooltip)) in
+                self.closable_tab_labels(project).into_iter().enumerate()
+            {
+                let active = self.page == AppPage::ClosableTab
+                    && self
+                        .active_closable_tab
+                        .as_ref()
+                        .is_some_and(|active| active.same_target(&tab));
+                let target_for_click = tab.clone();
+                let target_for_close = tab.clone();
+                let close_tip = format!("Close {label}");
+                tab_items.push(
+                    div()
+                        .id(("closable-tab", index))
+                        .role(Role::Tab)
+                        .aria_selected(active)
+                        .aria_label(label.clone())
+                        .relative()
+                        .flex()
+                        .flex_none()
+                        .items_center()
+                        .h(px(36.0))
+                        .max_w(px(200.0))
+                        .border_1()
+                        .border_color(gpui::transparent_black())
+                        .text_size(theme.text_size(TextSize::Sm))
+                        .font_weight(if active {
+                            FontWeight::MEDIUM
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(if active { colors.fg } else { colors.fg_muted })
+                        .child(
+                            div()
+                                .id(("closable-tab-label", index))
+                                .flex()
+                                .flex_1()
+                                .items_center()
+                                .min_w_0()
+                                .h_full()
+                                .px(px(8.0))
+                                .tab_index(0)
+                                .cursor_pointer()
+                                .hover(|style| style.text_color(colors.fg))
+                                .focus_ring(cx)
+                                .tooltip(Tooltip::text(tooltip.clone()))
+                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                    window.prevent_default()
+                                })
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.activate_closable_tab(
+                                        target_for_click.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .whitespace_nowrap()
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .child(label.clone()),
+                                ),
+                        )
+                        .child(
+                            IconButton::new(("closable-tab-close", index), IconName::X)
+                                .variant(ButtonVariant::Ghost)
+                                .size(ControlSize::Sm)
+                                .tooltip(close_tip)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.close_closable_tab(&target_for_close, window, cx);
+                                })),
+                        )
+                        .when(active, |tab| {
+                            tab.child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(2.0))
+                                    .bg(colors.fg),
+                            )
+                        })
+                        .into_any_element(),
+                );
+            }
+        }
         let tab_strip = div()
             .id("page-tabs")
             .role(Role::TabList)
             .flex()
-            .flex_none()
+            .flex_1()
+            .min_w_0()
             .items_center()
             .gap_1()
+            .overflow_x_scroll()
             .children(tab_items);
 
         let identity = match &self.workspace {
@@ -4063,140 +4814,19 @@ impl RepoticsApp {
             .into_any_element()
     }
 
-    fn docs_page(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let workspace_sections: &[DocSection] = self
-            .workspace
-            .as_ref()
-            .map(|workspace| workspace.sections.as_slice())
-            .unwrap_or(&[]);
-        let workspace_adrs: &[Decision] = self
-            .workspace
-            .as_ref()
-            .map(|workspace| workspace.decisions.as_slice())
-            .unwrap_or(&[]);
-        let project_markdown = self.project_snapshot.project_markdown_files();
-        if workspace_sections.is_empty() && workspace_adrs.is_empty() && project_markdown.is_empty()
-        {
-            return div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    EmptyState::new(
-                        "no-docs",
-                        IconName::BookOpen,
-                        "No documentation in this project",
-                    )
-                    .body("Add Markdown files to the project or documentation sections and ADRs to the workspace."),
-                )
-                .into_any_element();
-        }
+    fn document_pane(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        selected_document: &SelectedDocument,
+        open_in_tab: bool,
+    ) -> Option<(AnyElement, Option<AnyElement>)> {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
         let project_dir = self
             .project_dir
             .as_deref()
             .unwrap_or_else(|| Path::new("."));
-        let workspace_label = self
-            .workspace
-            .as_ref()
-            .map(|workspace| workspace_file_label(project_dir, &workspace.path));
-        let selected_document = self
-            .selected_document
-            .clone()
-            .filter(|document| match document {
-                SelectedDocument::WorkspaceSection(key) => {
-                    workspace_sections.iter().any(|section| &section.key == key)
-                }
-                SelectedDocument::WorkspaceAdr(key) => {
-                    workspace_adrs.iter().any(|decision| &decision.key == key)
-                }
-                SelectedDocument::ProjectDocument(path) => project_markdown
-                    .iter()
-                    .any(|file| file.kind == ProjectFileKind::Document && &file.path == path),
-                SelectedDocument::ProjectAdr(path) => project_markdown
-                    .iter()
-                    .any(|file| file.kind == ProjectFileKind::Adr && &file.path == path),
-            });
-        let location = match &selected_document {
-            Some(SelectedDocument::WorkspaceSection(_)) => match workspace_label.clone() {
-                Some(label) => DocumentLocation::WorkspaceFile(label),
-                None => return div().into_any_element(),
-            },
-            Some(SelectedDocument::WorkspaceAdr(_)) => match workspace_label.clone() {
-                Some(label) => DocumentLocation::WorkspaceAdrs(label),
-                None => return div().into_any_element(),
-            },
-            Some(SelectedDocument::ProjectDocument(path))
-            | Some(SelectedDocument::ProjectAdr(path)) => {
-                let folder = match &self.document_location {
-                    Some(DocumentLocation::ProjectFolder(folder))
-                        if folder_has_direct_markdown(&project_markdown, folder)
-                            && document_in_folder(path, folder, self.doc_include_subfolders) =>
-                    {
-                        folder.clone()
-                    }
-                    _ => document_parent(path).to_string(),
-                };
-                DocumentLocation::ProjectFolder(folder)
-            }
-            None => match &self.document_location {
-                Some(DocumentLocation::WorkspaceFile(label))
-                    if workspace_label.as_deref() == Some(label.as_str()) =>
-                {
-                    DocumentLocation::WorkspaceFile(label.clone())
-                }
-                Some(DocumentLocation::WorkspaceAdrs(label))
-                    if workspace_label.as_deref() == Some(label.as_str()) =>
-                {
-                    DocumentLocation::WorkspaceAdrs(label.clone())
-                }
-                _ => return div().into_any_element(),
-            },
-        };
-        let sidebar = self.docs_sidebar(
-            project_dir,
-            workspace_sections,
-            workspace_adrs,
-            &project_markdown,
-            &location,
-            selected_document.as_ref(),
-            cx,
-        );
-        let theme = cx.theme();
-        let colors = theme.colors.clone();
-        let Some(selected_document) = selected_document else {
-            let (id, icon, title) = match &location {
-                DocumentLocation::WorkspaceAdrs(_) => (
-                    "no-workspace-adrs",
-                    IconName::GitBranch,
-                    "No ADRs in this workspace",
-                ),
-                _ => (
-                    "no-workspace-docs",
-                    IconName::BookOpen,
-                    "No explicit documentation in this workspace",
-                ),
-            };
-            let main = div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(colors.bg)
-                .child(
-                    EmptyState::new(id, icon, title)
-                        .body("Select another workspace file or a project directory."),
-                );
-            return div()
-                .size_full()
-                .flex()
-                .min_h_0()
-                .child(sidebar)
-                .child(main)
-                .into_any_element();
-        };
         let (
             label,
             title,
@@ -4221,13 +4851,13 @@ impl RepoticsApp {
             bool,
         ) = match selected_document {
             SelectedDocument::WorkspaceSection(key) => {
-                let Some(section) = workspace_sections.iter().find(|section| section.key == key)
-                else {
-                    return div().into_any_element();
-                };
                 let Some(workspace) = self.workspace.as_ref() else {
-                    return div().into_any_element();
+                    return None;
                 };
+                let section = workspace
+                    .sections
+                    .iter()
+                    .find(|section| &section.key == key)?;
                 let base: Arc<Path> = workspace
                     .path
                     .parent()
@@ -4247,13 +4877,13 @@ impl RepoticsApp {
                 )
             }
             SelectedDocument::WorkspaceAdr(key) => {
-                let Some(decision) = workspace_adrs.iter().find(|decision| decision.key == key)
-                else {
-                    return div().into_any_element();
-                };
                 let Some(workspace) = self.workspace.as_ref() else {
-                    return div().into_any_element();
+                    return None;
                 };
+                let decision = workspace
+                    .decisions
+                    .iter()
+                    .find(|decision| &decision.key == key)?;
                 let base: Arc<Path> = workspace
                     .path
                     .parent()
@@ -4277,37 +4907,41 @@ impl RepoticsApp {
                 )
             }
             SelectedDocument::ProjectDocument(path) | SelectedDocument::ProjectAdr(path) => {
-                let Some(file) = project_markdown.iter().find(|file| file.path == path) else {
-                    return div().into_any_element();
-                };
+                let file = self.project_snapshot.file(path)?;
+                if !matches!(file.kind, ProjectFileKind::Document | ProjectFileKind::Adr) {
+                    return None;
+                }
                 let is_adr = file.kind == ProjectFileKind::Adr;
                 let file_path = project_index::key_path(project_dir, &file.path);
                 let content = match std::fs::read_to_string(&file_path) {
                     Ok(content) => content,
                     Err(error) => {
-                        return div()
-                            .size_full()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .p_8()
-                            .child(
-                                ErrorView::new(
-                                    if is_adr {
-                                        "project-adr-error"
-                                    } else {
-                                        "project-document-error"
-                                    },
-                                    IconName::TriangleAlert,
-                                    if is_adr {
-                                        "Could not read project ADR"
-                                    } else {
-                                        "Could not read project document"
-                                    },
+                        return Some((
+                            div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .p_8()
+                                .child(
+                                    ErrorView::new(
+                                        if is_adr {
+                                            "project-adr-error"
+                                        } else {
+                                            "project-document-error"
+                                        },
+                                        IconName::TriangleAlert,
+                                        if is_adr {
+                                            "Could not read project ADR"
+                                        } else {
+                                            "Could not read project document"
+                                        },
+                                    )
+                                    .detail(format!("{}: {error}", file_path.display())),
                                 )
-                                .detail(format!("{}: {error}", file_path.display())),
-                            )
-                            .into_any_element();
+                                .into_any_element(),
+                            None,
+                        ));
                     }
                 };
                 let parsed = document::parse_document(&content, None, &file.path);
@@ -4418,6 +5052,37 @@ impl RepoticsApp {
                     .text_color(colors.fg)
                     .child(title),
             );
+        let selected_for_button = selected_document.clone();
+        let controls = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .when(open_in_tab, |controls| {
+                controls.child(
+                    Button::new("doc-open-in-tab", "Open in tab")
+                        .variant(ButtonVariant::Ghost)
+                        .size(ControlSize::Sm)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_document_in_closable_tab(
+                                selected_for_button.clone(),
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+            })
+            .when(narrow && toc_available, |controls| {
+                controls.child(
+                    IconButton::new("doc-toc-toggle", IconName::List)
+                        .variant(ButtonVariant::Ghost)
+                        .size(ControlSize::Sm)
+                        .tooltip("On this page")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_doc_toc_popup(window, cx);
+                        })),
+                )
+            });
         let header = div()
             .flex_none()
             .flex()
@@ -4430,17 +5095,7 @@ impl RepoticsApp {
             .border_b_1()
             .border_color(colors.border)
             .child(title_block)
-            .when(narrow && toc_available, |header| {
-                header.child(
-                    IconButton::new("doc-toc-toggle", IconName::List)
-                        .variant(ButtonVariant::Ghost)
-                        .size(ControlSize::Sm)
-                        .tooltip("On this page")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.toggle_doc_toc_popup(window, cx);
-                        })),
-                )
-            });
+            .child(controls);
 
         let scroll = ScrollArea::new("docs-scroll")
             .vertical()
@@ -4574,12 +5229,194 @@ impl RepoticsApp {
                         .child(div().p_2().child(toc)),
                 )
         });
+        Some((
+            main.into_any_element(),
+            right_rail.map(|rail| rail.into_any_element()),
+        ))
+    }
 
+    fn docs_page(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let workspace_sections: &[DocSection] = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.sections.as_slice())
+            .unwrap_or(&[]);
+        let workspace_adrs: &[Decision] = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace.decisions.as_slice())
+            .unwrap_or(&[]);
+        let project_markdown = self.project_snapshot.project_markdown_files();
+        if workspace_sections.is_empty() && workspace_adrs.is_empty() && project_markdown.is_empty()
+        {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    EmptyState::new(
+                        "no-docs",
+                        IconName::BookOpen,
+                        "No documentation in this project",
+                    )
+                    .body("Add Markdown files to the project or documentation sections and ADRs to the workspace."),
+                )
+                .into_any_element();
+        }
+        let project_dir = self
+            .project_dir
+            .as_deref()
+            .unwrap_or_else(|| Path::new("."));
+        let workspace_label = self
+            .workspace
+            .as_ref()
+            .map(|workspace| workspace_file_label(project_dir, &workspace.path));
+        let selected_document = self
+            .selected_document
+            .clone()
+            .filter(|document| match document {
+                SelectedDocument::WorkspaceSection(key) => {
+                    workspace_sections.iter().any(|section| &section.key == key)
+                }
+                SelectedDocument::WorkspaceAdr(key) => {
+                    workspace_adrs.iter().any(|decision| &decision.key == key)
+                }
+                SelectedDocument::ProjectDocument(path) => project_markdown
+                    .iter()
+                    .any(|file| file.kind == ProjectFileKind::Document && &file.path == path),
+                SelectedDocument::ProjectAdr(path) => project_markdown
+                    .iter()
+                    .any(|file| file.kind == ProjectFileKind::Adr && &file.path == path),
+            });
+        let location = match &selected_document {
+            Some(SelectedDocument::WorkspaceSection(_)) => match workspace_label.clone() {
+                Some(label) => DocumentLocation::WorkspaceFile(label),
+                None => return div().into_any_element(),
+            },
+            Some(SelectedDocument::WorkspaceAdr(_)) => match workspace_label.clone() {
+                Some(label) => DocumentLocation::WorkspaceAdrs(label),
+                None => return div().into_any_element(),
+            },
+            Some(SelectedDocument::ProjectDocument(path))
+            | Some(SelectedDocument::ProjectAdr(path)) => {
+                let folder = match &self.document_location {
+                    Some(DocumentLocation::ProjectFolder(folder))
+                        if folder_has_direct_markdown(&project_markdown, folder)
+                            && document_in_folder(path, folder, self.doc_include_subfolders) =>
+                    {
+                        folder.clone()
+                    }
+                    _ => document_parent(path).to_string(),
+                };
+                DocumentLocation::ProjectFolder(folder)
+            }
+            None => match &self.document_location {
+                Some(DocumentLocation::WorkspaceFile(label))
+                    if workspace_label.as_deref() == Some(label.as_str()) =>
+                {
+                    DocumentLocation::WorkspaceFile(label.clone())
+                }
+                Some(DocumentLocation::WorkspaceAdrs(label))
+                    if workspace_label.as_deref() == Some(label.as_str()) =>
+                {
+                    DocumentLocation::WorkspaceAdrs(label.clone())
+                }
+                _ => return div().into_any_element(),
+            },
+        };
+        let sidebar = self.docs_sidebar(
+            project_dir,
+            workspace_sections,
+            workspace_adrs,
+            &project_markdown,
+            &location,
+            selected_document.as_ref(),
+            cx,
+        );
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let Some(selected_document) = selected_document.as_ref() else {
+            let (id, icon, title) = match &location {
+                DocumentLocation::WorkspaceAdrs(_) => (
+                    "no-workspace-adrs",
+                    IconName::GitBranch,
+                    "No ADRs in this workspace",
+                ),
+                _ => (
+                    "no-workspace-docs",
+                    IconName::BookOpen,
+                    "No explicit documentation in this workspace",
+                ),
+            };
+            let main = div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(colors.bg)
+                .child(
+                    EmptyState::new(id, icon, title)
+                        .body("Select another workspace file or a project directory."),
+                );
+            return div()
+                .size_full()
+                .flex()
+                .min_h_0()
+                .child(sidebar)
+                .child(main)
+                .into_any_element();
+        };
+        let Some((main, right_rail)) = self.document_pane(window, cx, selected_document, true)
+        else {
+            return div().into_any_element();
+        };
         div()
             .size_full()
             .flex()
             .min_h_0()
             .child(sidebar)
+            .child(main)
+            .when_some(right_rail, |page, rail| page.child(rail))
+            .into_any_element()
+    }
+
+    fn closable_tab_page(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(active) = self.active_closable_tab.as_ref() else {
+            return div().into_any_element();
+        };
+        let Some(selected) = self.selected_document_for_tab(active) else {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(EmptyState::new(
+                    "closable-tab-missing",
+                    IconName::BookOpen,
+                    "Document unavailable",
+                ))
+                .into_any_element();
+        };
+        let Some((main, right_rail)) = self.document_pane(window, cx, &selected, false) else {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(EmptyState::new(
+                    "closable-tab-missing",
+                    IconName::BookOpen,
+                    "Document unavailable",
+                ))
+                .into_any_element();
+        };
+        div()
+            .size_full()
+            .flex()
+            .min_h_0()
             .child(main)
             .when_some(right_rail, |page, rail| page.child(rail))
             .into_any_element()
@@ -4633,6 +5470,68 @@ impl RepoticsApp {
                 .child(select)
                 .into_any_element(),
         )
+    }
+
+    fn visited_document_row_text(
+        &self,
+        project_dir: &Path,
+        entry: &VisitedDocument,
+    ) -> (String, String) {
+        match entry {
+            VisitedDocument::Workspace {
+                workspace: workspace_path,
+                key,
+                title,
+                scope,
+            } => {
+                let resolved = self
+                    .workspace
+                    .as_ref()
+                    .filter(|workspace| {
+                        project_index::path_key(project_dir, &workspace.path)
+                            == workspace_path.as_str()
+                    })
+                    .and_then(|workspace| {
+                        workspace
+                            .sections
+                            .iter()
+                            .find(|section| &section.key == key)
+                            .map(|section| (section.title.clone(), section.scope_label.clone()))
+                    });
+                resolved.unwrap_or_else(|| (title.clone(), scope.clone()))
+            }
+            VisitedDocument::WorkspaceAdr {
+                workspace: workspace_path,
+                key,
+                title,
+                scope,
+            } => {
+                let resolved = self
+                    .workspace
+                    .as_ref()
+                    .filter(|workspace| {
+                        project_index::path_key(project_dir, &workspace.path)
+                            == workspace_path.as_str()
+                    })
+                    .and_then(|workspace| {
+                        workspace
+                            .decisions
+                            .iter()
+                            .find(|decision| &decision.key == key)
+                            .map(|decision| (decision.title.clone(), decision.scope_label.clone()))
+                    });
+                resolved.unwrap_or_else(|| (title.clone(), scope.clone()))
+            }
+            VisitedDocument::Project { path, title } => {
+                let resolved = self
+                    .project_snapshot
+                    .file(path)
+                    .map(|file| file.title.clone())
+                    .filter(|title| !title.is_empty())
+                    .unwrap_or_else(|| title.clone());
+                (resolved, path.clone())
+            }
+        }
     }
 
     fn docs_sidebar(
@@ -4762,100 +5661,50 @@ impl RepoticsApp {
             }
         };
 
-        let history_rows: Vec<AnyElement> = self
+        let open_tabs = self.closable_tabs.tabs(project_dir).to_vec();
+        let mut history_rows: Vec<AnyElement> = Vec::new();
+        for (index, tab) in open_tabs.iter().enumerate() {
+            let (row_title, row_description) = self.visited_document_row_text(project_dir, tab);
+            let selected = visited_document_is_selected(tab, selected_key);
+            let target = tab.clone();
+            history_rows.push(
+                div()
+                    .relative()
+                    .rounded(theme.radius(Radius::Md))
+                    .bg(colors.selection)
+                    .border_l_2()
+                    .border_color(colors.accent)
+                    .child(
+                        ListItem::new(("sticky-doc-row", index), row_title)
+                            .description(row_description)
+                            .selected(selected)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.activate_closable_tab(target.clone(), window, cx);
+                            })),
+                    )
+                    .into_any_element(),
+            );
+        }
+        for (index, entry) in self
             .recent_documents
             .entries(project_dir)
             .iter()
+            .filter(|entry| !open_tabs.iter().any(|tab| tab.same_target(entry)))
             .enumerate()
-            .map(|(index, entry)| {
-                let (row_title, row_description) = match entry {
-                    VisitedDocument::Workspace {
-                        workspace: workspace_path,
-                        key,
-                        title,
-                        scope,
-                    } => {
-                        let resolved = self
-                            .workspace
-                            .as_ref()
-                            .filter(|workspace| {
-                                project_index::path_key(project_dir, &workspace.path)
-                                    == workspace_path.as_str()
-                            })
-                            .and_then(|workspace| {
-                                workspace
-                                    .sections
-                                    .iter()
-                                    .find(|section| &section.key == key)
-                                    .map(|section| {
-                                        (section.title.clone(), section.scope_label.clone())
-                                    })
-                            });
-                        resolved.unwrap_or_else(|| (title.clone(), scope.clone()))
-                    }
-                    VisitedDocument::WorkspaceAdr {
-                        workspace: workspace_path,
-                        key,
-                        title,
-                        scope,
-                    } => {
-                        let resolved = self
-                            .workspace
-                            .as_ref()
-                            .filter(|workspace| {
-                                project_index::path_key(project_dir, &workspace.path)
-                                    == workspace_path.as_str()
-                            })
-                            .and_then(|workspace| {
-                                workspace
-                                    .decisions
-                                    .iter()
-                                    .find(|decision| &decision.key == key)
-                                    .map(|decision| {
-                                        (decision.title.clone(), decision.scope_label.clone())
-                                    })
-                            });
-                        resolved.unwrap_or_else(|| (title.clone(), scope.clone()))
-                    }
-                    VisitedDocument::Project { path, title } => {
-                        let resolved = self
-                            .project_snapshot
-                            .file(path)
-                            .map(|file| file.title.clone())
-                            .filter(|title| !title.is_empty())
-                            .unwrap_or_else(|| title.clone());
-                        (resolved, path.clone())
-                    }
-                };
-                let selected = match (selected_key, entry) {
-                    (
-                        Some(SelectedDocument::WorkspaceSection(selected)),
-                        VisitedDocument::Workspace { key, .. },
-                    ) => selected == key,
-                    (
-                        Some(SelectedDocument::WorkspaceAdr(selected)),
-                        VisitedDocument::WorkspaceAdr { key, .. },
-                    ) => selected == key,
-                    (
-                        Some(SelectedDocument::ProjectDocument(selected)),
-                        VisitedDocument::Project { path, .. },
-                    )
-                    | (
-                        Some(SelectedDocument::ProjectAdr(selected)),
-                        VisitedDocument::Project { path, .. },
-                    ) => selected == path,
-                    _ => false,
-                };
-                let entry = entry.clone();
+        {
+            let (row_title, row_description) = self.visited_document_row_text(project_dir, entry);
+            let selected = visited_document_is_selected(entry, selected_key);
+            let entry = entry.clone();
+            history_rows.push(
                 ListItem::new(("recent-doc-row", index), row_title)
                     .description(row_description)
                     .selected(selected)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_visited_document(entry.clone(), window, cx);
                     }))
-                    .into_any_element()
-            })
-            .collect();
+                    .into_any_element(),
+            );
+        }
 
         let mut workspace_files = self.workspace_files.clone();
         if let Some(workspace) = &self.workspace
@@ -5486,6 +6335,30 @@ fn document_in_folder(path: &str, folder: &str, include_subfolders: bool) -> boo
     }
 }
 
+fn visited_document_is_selected(
+    entry: &VisitedDocument,
+    selected_key: Option<&SelectedDocument>,
+) -> bool {
+    match (selected_key, entry) {
+        (
+            Some(SelectedDocument::WorkspaceSection(selected)),
+            VisitedDocument::Workspace { key, .. },
+        ) => selected == key,
+        (
+            Some(SelectedDocument::WorkspaceAdr(selected)),
+            VisitedDocument::WorkspaceAdr { key, .. },
+        ) => selected == key,
+        (
+            Some(SelectedDocument::ProjectDocument(selected)),
+            VisitedDocument::Project { path, .. },
+        )
+        | (Some(SelectedDocument::ProjectAdr(selected)), VisitedDocument::Project { path, .. }) => {
+            selected == path
+        }
+        _ => false,
+    }
+}
+
 fn nonempty_text(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)
@@ -6009,6 +6882,7 @@ impl RepoticsApp {
             .on_action(cx.listener(Self::open_recent_workspace_action))
             .on_action(cx.listener(Self::toggle_command_palette_action))
             .on_action(cx.listener(Self::toggle_quick_open_action))
+            .on_action(cx.listener(Self::close_tab_action))
             .on_action(cx.listener(Self::quit_action))
             .on_action(cx.listener(Self::show_about_action))
             .child(self.menu_bar(window, cx))
@@ -6089,6 +6963,7 @@ impl Render for RepoticsApp {
                 AppPage::Dashboard => self.dashboard_page(cx),
                 AppPage::Diagrams => self.diagrams_page(window, cx),
                 AppPage::Documentation => self.docs_page(window, cx),
+                AppPage::ClosableTab => self.closable_tab_page(window, cx),
             }
         };
 

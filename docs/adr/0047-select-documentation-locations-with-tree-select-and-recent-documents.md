@@ -8,6 +8,7 @@ Amended
 
 Amended by [48. Split the Documentation sidebar into stacked location and Recently visited panes](0048-split-the-documentation-sidebar-into-stacked-location-and-recently-visited-panes.md): the sidebar keeps one column, splits into a resizable location list pane and a Recently visited pane that stays visible when empty, and persists the split under the XDG data directory.
 Amended by [49. Browse workspace and Project ADRs inside Documentation](0049-browse-workspace-and-project-adrs-inside-documentation.md): a loaded workspace gains an `ADRs` child location, Project ADRs join directory locations, default landing includes ADRs, and Recently visited records ADRs.
+Amended by [50. Display documents in closable tabs](0050-display-documents-in-closable-tabs.md): a document in a closable tab becomes a sticky entry recorded once instead of moving to the top on every open.
 
 Amends [41. Render project Markdown and project ADRs](0041-render-project-markdown-and-project-adrs.md): the Documentation sidebar replaces the flat Project files group with a location TreeSelect and per-project Recently visited history.
 

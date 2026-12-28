@@ -22,6 +22,11 @@ pub(crate) const QUIT_SHORTCUT: &str = "cmd-q";
 #[cfg(not(target_os = "macos"))]
 pub(crate) const QUIT_SHORTCUT: &str = "ctrl-q";
 
+#[cfg(target_os = "macos")]
+pub(crate) const CLOSE_TAB_SHORTCUT: &str = "cmd-w";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const CLOSE_TAB_SHORTCUT: &str = "ctrl-w";
+
 /// A user-invokable operation in the command catalog, with one stable title.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ApplicationCommand {
@@ -112,26 +117,87 @@ impl ApplicationCommand {
     }
 }
 
+/// A command that appears only in the Command palette.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaletteCommand {
+    CloseTab,
+}
+
+impl PaletteCommand {
+    /// Every palette command in palette order.
+    pub(crate) const ALL: [Self; 1] = [Self::CloseTab];
+
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::CloseTab => "Close tab",
+        }
+    }
+
+    pub(crate) fn shortcut(self) -> Option<&'static str> {
+        match self {
+            Self::CloseTab => Some(CLOSE_TAB_SHORTCUT),
+        }
+    }
+}
+
+/// One row of the Command palette: an application command or a palette command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PaletteEntry {
+    Application(ApplicationCommand),
+    Palette(PaletteCommand),
+}
+
+impl PaletteEntry {
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::Application(command) => command.title(),
+            Self::Palette(command) => command.title(),
+        }
+    }
+
+    pub(crate) fn shortcut(self) -> Option<&'static str> {
+        match self {
+            Self::Application(command) => command.shortcut(),
+            Self::Palette(command) => command.shortcut(),
+        }
+    }
+}
+
+pub(crate) trait CommandTitle: Copy {
+    fn command_title(self) -> &'static str;
+}
+
+impl CommandTitle for ApplicationCommand {
+    fn command_title(self) -> &'static str {
+        self.title()
+    }
+}
+
+impl CommandTitle for PaletteEntry {
+    fn command_title(self) -> &'static str {
+        self.title()
+    }
+}
+
 /// Filters commands by title. An empty query keeps the catalog order;
 /// otherwise matches are ranked best first, then by title length and title.
-pub(crate) fn filter_commands(
-    commands: impl IntoIterator<Item = ApplicationCommand>,
+pub(crate) fn filter_commands<T: CommandTitle>(
+    commands: impl IntoIterator<Item = T>,
     query: &str,
-) -> Vec<ApplicationCommand> {
+) -> Vec<T> {
     let query = query.trim();
     if query.is_empty() {
         return commands.into_iter().collect();
     }
-
-    let mut matches: Vec<(ApplicationCommand, i32)> = commands
+    let mut matches: Vec<(T, i32)> = commands
         .into_iter()
-        .filter_map(|command| fuzzy(query, command.title()).map(|fit| (command, fit.score)))
+        .filter_map(|command| fuzzy(query, command.command_title()).map(|fit| (command, fit.score)))
         .collect();
     matches.sort_by(|(left, left_score), (right, right_score)| {
         right_score
             .cmp(left_score)
-            .then_with(|| left.title().len().cmp(&right.title().len()))
-            .then_with(|| left.title().cmp(right.title()))
+            .then_with(|| left.command_title().len().cmp(&right.command_title().len()))
+            .then_with(|| left.command_title().cmp(right.command_title()))
     });
     matches.into_iter().map(|(command, _)| command).collect()
 }
@@ -174,6 +240,23 @@ mod tests {
     fn ranking_prefers_contiguous_and_word_start_matches() {
         let matches = filter_commands(ApplicationCommand::ALL, "sa");
         assert_eq!(matches.first(), Some(&ApplicationCommand::SaveLayout));
+    }
+
+    #[test]
+    fn palette_close_tab_filters_with_application_commands() {
+        let entries = [
+            PaletteEntry::Application(ApplicationCommand::Dashboard),
+            PaletteEntry::Palette(PaletteCommand::CloseTab),
+        ];
+        assert_eq!(
+            filter_commands(entries, "close"),
+            vec![PaletteEntry::Palette(PaletteCommand::CloseTab)]
+        );
+        assert_eq!(PaletteCommand::CloseTab.title(), "Close tab");
+        assert_eq!(
+            PaletteEntry::Palette(PaletteCommand::CloseTab).shortcut(),
+            Some(CLOSE_TAB_SHORTCUT)
+        );
     }
 
     #[test]
