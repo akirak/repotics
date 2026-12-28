@@ -2,6 +2,8 @@
 
 use std::path::Path;
 
+use ely_gpui_component::documents::{markdown_tree, mdast};
+
 /// Flat scalar metadata read from leading Markdown front matter.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct FrontMatter {
@@ -148,6 +150,55 @@ fn split_first_h1(markdown: &str) -> Option<(String, String)> {
     None
 }
 
+/// Keeps ely-documents from panicking over a link reference definition that
+/// pulldown-cmark leaves inside a preceding list's span.
+pub(crate) fn renderable_markdown(markdown: String) -> String {
+    let tree = markdown_tree(&markdown);
+    let mut insert_at = Vec::new();
+    collect_list_definitions(&tree, &mut insert_at);
+    if insert_at.is_empty() {
+        return markdown;
+    }
+    insert_at.sort_unstable();
+    insert_at.dedup();
+    let mut out = String::with_capacity(markdown.len() + insert_at.len() * 2);
+    let mut from = 0;
+    for at in insert_at {
+        if at < from || at > markdown.len() {
+            continue;
+        }
+        out.push_str(&markdown[from..at]);
+        let rest = &markdown[at..];
+        out.push_str(if rest.starts_with("\r\n") {
+            "\r\n"
+        } else if rest.starts_with('\n') {
+            "\n"
+        } else if rest.starts_with('\r') {
+            "\r"
+        } else {
+            "\n"
+        });
+        from = at;
+    }
+    out.push_str(&markdown[from..]);
+    out
+}
+
+fn collect_list_definitions(node: &mdast::Node, out: &mut Vec<usize>) {
+    if let mdast::Node::List(list) = node {
+        for child in &list.children {
+            if let mdast::Node::Definition(definition) = child {
+                out.push(definition.position.end);
+            }
+        }
+    }
+    if let Some(children) = node.children() {
+        for child in children {
+            collect_list_definitions(child, out);
+        }
+    }
+}
+
 pub(crate) fn adr_number(filename: &str) -> Option<String> {
     let name = Path::new(filename).file_name()?.to_str()?;
     let digits: String = name.chars().take_while(char::is_ascii_digit).collect();
@@ -200,5 +251,27 @@ mod tests {
         assert_eq!(parts.body, "## Only second\nBody");
         assert_eq!(adr_number("docs/adr/0001-title.md"), Some("0001".into()));
         assert_eq!(adr_number("README.md"), None);
+    }
+
+    #[test]
+    fn renderable_markdown_separates_definitions_swallowed_by_a_list() {
+        let markdown = "- item\n\n[unreleased]: https://github.com/0xff-ai/ael/compare/v0.3.0...HEAD\n[0.3.0]: https://example.com\n";
+        assert_eq!(
+            renderable_markdown(markdown.to_string()),
+            "- item\n\n[unreleased]: https://github.com/0xff-ai/ael/compare/v0.3.0...HEAD\n\n[0.3.0]: https://example.com\n"
+        );
+        assert_eq!(
+            renderable_markdown(
+                "- item\r\n\r\n[unreleased]: https://example.com\r\n[0.3.0]: https://example.com\r\n"
+                    .to_string()
+            ),
+            "- item\r\n\r\n[unreleased]: https://example.com\r\n\r\n[0.3.0]: https://example.com\r\n"
+        );
+        for unchanged in [
+            "# Title\n\n- item\n\n[unreleased]: https://example.com\n",
+            "- [site]: https://ely.dev\n- [pic]: a.png\n",
+        ] {
+            assert_eq!(renderable_markdown(unchanged.to_string()), unchanged);
+        }
     }
 }

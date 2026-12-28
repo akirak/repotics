@@ -3489,6 +3489,7 @@ impl RepoticsApp {
 
     fn heading_anchor_for_fragment(&self, fragment: &str) -> Option<SharedString> {
         let body = self.current_document_body()?;
+        let body = document::renderable_markdown(body);
         let outline = ely_gpui_component::documents::outline(&body);
         heading_anchor_for_fragment(&outline, fragment)
     }
@@ -4384,6 +4385,7 @@ impl RepoticsApp {
                 .into_any_element()
         });
 
+        let body = document::renderable_markdown(body);
         let outline = ely_gpui_component::documents::outline(&body);
         let toc_available = toc_allowed && !outline.is_empty();
         let wide = window.viewport_size().width >= px(DOCS_RAIL_BREAKPOINT);
