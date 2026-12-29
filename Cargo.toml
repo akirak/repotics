@@ -38,3 +38,6 @@ serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 toml = "0.8"
 ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
+
+[dev-dependencies]
+ferrum-flow = { git = "https://github.com/akirak/ferrum-flow", branch = "develop", features = ["testing"] }

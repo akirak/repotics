@@ -34,10 +34,10 @@ use ferrum_flow::FlowCanvas;
 use gpui::WeakEntity;
 use gpui::{
     Action, AnyElement, App, AppContext as _, Axis, Bounds, Context, Entity, FocusHandle,
-    FontWeight, IntoElement, KeyBinding, KeyDownEvent, Menu, MenuItem, MouseButton, ObjectFit,
-    ParentElement, PathPromptOptions, Render, Role, SharedString, Size, Styled, Subscription,
-    SystemMenuType, TitlebarOptions, Window, WindowBounds, WindowOptions, actions, div, point,
-    prelude::*, px, size,
+    FontWeight, IntoElement, KeyBinding, KeyDownEvent, KeyUpEvent, Menu, MenuItem, MouseButton,
+    ObjectFit, ParentElement, PathPromptOptions, Render, Role, SharedString, Size, Styled,
+    Subscription, SystemMenuType, TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
+    div, point, prelude::*, px, size,
 };
 use gpui_kit::base::{
     MarkdownExtensions, SelectionFormat, TextSelection, TextSelectionLayer, TextView, TextViewState,
@@ -49,7 +49,7 @@ use crate::{
         OPEN_DIRECTORY_SHORTCUT, OPEN_WITH_EDITOR_SHORTCUT, PREVIOUS_TAB_SHORTCUT, PaletteCommand,
         PaletteEntry, QUICK_OPEN_SHORTCUT, QUIT_SHORTCUT, filter_commands,
     },
-    diagram::{self, AlignKind, DistributeKind},
+    diagram::{self, AlignKind, DistributeKind, SpacePanState},
     document, document_view,
     linear::{
         self, ColumnIssues, IssueCreateInput, IssueQuery, IssueUpdateInput, LinearAssociations,
@@ -328,6 +328,7 @@ pub struct RepoticsApp {
     canvas_subscription: Option<Subscription>,
     edit_mode: bool,
     dirty: Arc<AtomicBool>,
+    space_pan: Arc<SpacePanState>,
     selected_document: Option<SelectedDocument>,
     document_location: Option<DocumentLocation>,
     doc_include_subfolders: bool,
@@ -471,6 +472,7 @@ impl RepoticsApp {
             canvas_subscription: None,
             edit_mode: false,
             dirty: Arc::new(AtomicBool::new(false)),
+            space_pan: Arc::new(SpacePanState::new()),
             selected_document: None,
             document_location: None,
             doc_include_subfolders: false,
@@ -717,6 +719,7 @@ impl RepoticsApp {
         self.canvas_subscription = None;
         self.edit_mode = false;
         self.dirty.store(false, Ordering::Relaxed);
+        self.space_pan = Arc::new(SpacePanState::new());
         self.selected_document = None;
         self.document_location = None;
         self.active_closable_tab = None;
@@ -769,6 +772,7 @@ impl RepoticsApp {
         self.canvas_subscription = None;
         self.edit_mode = false;
         self.dirty.store(false, Ordering::Relaxed);
+        self.space_pan = Arc::new(SpacePanState::new());
         self.selected_document = None;
         self.document_location = None;
         self.active_closable_tab = None;
@@ -2672,6 +2676,7 @@ impl RepoticsApp {
         } else {
             None
         };
+        self.space_pan = Arc::new(SpacePanState::new());
         let Some(workspace) = self.workspace.as_ref() else {
             return;
         };
@@ -2718,9 +2723,18 @@ impl RepoticsApp {
 
         let resolved_for_canvas = resolved.clone();
         let dirty = self.dirty.clone();
+        let space_pan = self.space_pan.clone();
         let dark = self.dark;
         let canvas = cx.new(|ctx| {
-            diagram::create_canvas(&resolved_for_canvas, edit, dark, dirty, window, ctx)
+            diagram::create_canvas(
+                &resolved_for_canvas,
+                edit,
+                dark,
+                dirty,
+                space_pan,
+                window,
+                ctx,
+            )
         });
         let subscription = cx.observe(&canvas, |this, _, cx| {
             this.sync_menus_on_dirty_change(cx);
@@ -5327,12 +5341,11 @@ impl RepoticsApp {
                 .into_any_element();
         }
         if let Some(canvas) = &self.canvas {
-            return div()
-                .flex_1()
-                .min_h_0()
-                .relative()
-                .child(canvas.clone())
-                .into_any_element();
+            let mut container = div().flex_1().min_h_0().relative().child(canvas.clone());
+            if let Some(cursor) = self.space_pan.cursor().cursor_style() {
+                container = container.cursor(cursor);
+            }
+            return container.into_any_element();
         }
         div()
             .size_full()
@@ -7433,6 +7446,38 @@ fn image_view_page(
 }
 
 impl RepoticsApp {
+    fn track_space_pan_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.canvas.is_some()
+            && !self.palette_open
+            && !self.quick_open_open
+            && !self.about_open
+            && !self.overview_open
+            && event.keystroke.key == "space"
+            && !event.keystroke.modifiers.modified()
+            && !self.space_pan.is_space_held()
+        {
+            self.space_pan.set_space_held(true);
+            cx.notify();
+        }
+    }
+
+    fn track_space_pan_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.keystroke.key == "space" && self.space_pan.is_space_held() {
+            self.space_pan.set_space_held(false);
+            cx.notify();
+        }
+    }
+
     fn window_frame(
         &self,
         content: AnyElement,
@@ -7450,6 +7495,8 @@ impl RepoticsApp {
             .font_family(theme.font_family.clone())
             .text_size(theme.text_size(TextSize::Base))
             .track_focus(&self.root_focus)
+            .capture_key_down(cx.listener(Self::track_space_pan_key_down))
+            .capture_key_up(cx.listener(Self::track_space_pan_key_up))
             .on_action(cx.listener(Self::run_application_command_action))
             .on_action(cx.listener(Self::open_directory_action))
             .on_action(cx.listener(Self::open_with_editor_action))

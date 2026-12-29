@@ -4,18 +4,21 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
 
 use ferrum_flow::{
     AlignPlugin, BackgroundPlugin, Command, CommandContext, EdgeId, EventResult, FitAllGraphPlugin,
-    FlowCanvas, FlowEvent, FlowTheme, Graph, GraphPlugin, HistoryPlugin, MinimapPlugin,
-    NestedNodeDragPlugin, NodeCardVariant, NodeDragEvent, NodeId, NodeRenderer, Plugin,
-    PluginContext, RenderContext, RenderLayer, SelectionPlugin, SnapGuidesPlugin, ToastPlugin,
-    ViewportPlugin, ZoomControlsPlugin,
+    FlowCanvas, FlowEvent, FlowTheme, Graph, GraphPlugin, HistoryPlugin, InputEvent, Interaction,
+    InteractionResult, MinimapPlugin, NestedNodeDragPlugin, NodeCardVariant, NodeDragEvent, NodeId,
+    NodeRenderer, Plugin, PluginContext, RenderContext, RenderLayer, SelectionPlugin,
+    SnapGuidesPlugin, ToastPlugin, ViewportPlugin, ZoomControlsPlugin,
 };
-use gpui::{AnyElement, Context, FontWeight, Pixels, Point, Window, div, prelude::*, px, rgb};
+use gpui::{
+    AnyElement, Context, CursorStyle, FontWeight, MouseButton, Pixels, Point, Window, div,
+    prelude::*, px, rgb,
+};
 use serde_json::json;
 
 use crate::{
@@ -26,6 +29,206 @@ use crate::{
 const NODE_RENDERER: &str = "structurizr";
 const ACCENT_LIGHT: u32 = 0x2863ab;
 const ACCENT_DARK: u32 = 0x7fa7e0;
+
+/// Cursor state for Space-drag panning; shared with the app so Space works without prior canvas focus.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum SpacePanCursor {
+    #[default]
+    Default = 0,
+    Grab = 1,
+    Grabbing = 2,
+}
+
+impl SpacePanCursor {
+    pub fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Grab,
+            2 => Self::Grabbing,
+            _ => Self::Default,
+        }
+    }
+
+    pub fn cursor_style(self) -> Option<CursorStyle> {
+        match self {
+            Self::Default => None,
+            Self::Grab => Some(CursorStyle::OpenHand),
+            Self::Grabbing => Some(CursorStyle::ClosedHand),
+        }
+    }
+}
+
+/// Shared Space-held, panning and cursor state for a diagram canvas.
+#[derive(Debug)]
+pub struct SpacePanState {
+    space_held: AtomicBool,
+    panning: AtomicBool,
+    cursor: AtomicU8,
+}
+
+impl Default for SpacePanState {
+    fn default() -> Self {
+        Self {
+            space_held: AtomicBool::new(false),
+            panning: AtomicBool::new(false),
+            cursor: AtomicU8::new(SpacePanCursor::Default as u8),
+        }
+    }
+}
+
+impl SpacePanState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cursor(&self) -> SpacePanCursor {
+        SpacePanCursor::from_u8(self.cursor.load(Ordering::Relaxed))
+    }
+
+    pub fn is_space_held(&self) -> bool {
+        self.space_held.load(Ordering::Relaxed)
+    }
+
+    pub fn set_space_held(&self, held: bool) {
+        self.space_held.store(held, Ordering::Relaxed);
+        self.refresh_cursor();
+    }
+
+    fn begin_pan(&self) {
+        self.panning.store(true, Ordering::Relaxed);
+        self.refresh_cursor();
+    }
+
+    fn end_pan(&self) {
+        self.panning.store(false, Ordering::Relaxed);
+        self.refresh_cursor();
+    }
+
+    fn refresh_cursor(&self) {
+        let cursor = if self.panning.load(Ordering::Relaxed) {
+            SpacePanCursor::Grabbing
+        } else if self.space_held.load(Ordering::Relaxed) {
+            SpacePanCursor::Grab
+        } else {
+            SpacePanCursor::Default
+        };
+        self.cursor.store(cursor as u8, Ordering::Relaxed);
+    }
+}
+
+fn is_plain_space(keystroke: &gpui::Keystroke) -> bool {
+    keystroke.key == "space" && !keystroke.modifiers.modified()
+}
+
+/// Space + left drag pans the canvas above scene plugins and below canvas overlays.
+struct SpacePanPlugin {
+    state: Arc<SpacePanState>,
+}
+
+impl SpacePanPlugin {
+    fn new(state: Arc<SpacePanState>) -> Self {
+        Self { state }
+    }
+}
+
+impl Plugin for SpacePanPlugin {
+    fn name(&self) -> &'static str {
+        "repotics_space_pan"
+    }
+
+    fn priority(&self) -> i32 {
+        127
+    }
+
+    fn on_event(&mut self, event: &FlowEvent, ctx: &mut PluginContext) -> EventResult {
+        match event {
+            FlowEvent::Input(InputEvent::KeyDown(ev)) if is_plain_space(&ev.keystroke) => {
+                if !self.state.is_space_held() {
+                    self.state.set_space_held(true);
+                    ctx.notify();
+                }
+                EventResult::Stop
+            }
+            FlowEvent::Input(InputEvent::KeyUp(ev)) if ev.keystroke.key == "space" => {
+                if self.state.is_space_held() {
+                    self.state.set_space_held(false);
+                    ctx.notify();
+                }
+                EventResult::Stop
+            }
+            FlowEvent::Input(InputEvent::MouseDown(ev))
+                if ev.button == MouseButton::Left && self.state.is_space_held() =>
+            {
+                self.state.begin_pan();
+                ctx.start_interaction(SpacePanning {
+                    start_mouse: ev.position,
+                    start_offset: ctx.offset(),
+                    state: Arc::clone(&self.state),
+                });
+                ctx.notify();
+                EventResult::Stop
+            }
+            _ => EventResult::Continue,
+        }
+    }
+}
+
+struct SpacePanning {
+    start_mouse: Point<Pixels>,
+    start_offset: Point<Pixels>,
+    state: Arc<SpacePanState>,
+}
+
+impl Interaction for SpacePanning {
+    fn on_mouse_move(
+        &mut self,
+        ev: &gpui::MouseMoveEvent,
+        ctx: &mut PluginContext,
+    ) -> InteractionResult {
+        let dx = ev.position.x - self.start_mouse.x;
+        let dy = ev.position.y - self.start_mouse.y;
+        ctx.set_offset(Point::new(
+            self.start_offset.x + dx,
+            self.start_offset.y + dy,
+        ));
+        ctx.notify();
+        InteractionResult::Continue
+    }
+
+    fn on_mouse_up(
+        &mut self,
+        _ev: &gpui::MouseUpEvent,
+        ctx: &mut PluginContext,
+    ) -> InteractionResult {
+        self.state.end_pan();
+        ctx.execute_command(SpacePanCommand {
+            from: self.start_offset,
+            to: ctx.offset(),
+        });
+        ctx.cancel_interaction();
+        ctx.notify();
+        InteractionResult::End
+    }
+}
+
+struct SpacePanCommand {
+    from: Point<Pixels>,
+    to: Point<Pixels>,
+}
+
+impl Command for SpacePanCommand {
+    fn name(&self) -> &'static str {
+        "space_panning"
+    }
+
+    fn execute(&mut self, ctx: &mut CommandContext) {
+        ctx.set_offset(self.to);
+    }
+
+    fn undo(&mut self, ctx: &mut CommandContext) {
+        ctx.set_offset(self.from);
+    }
+}
 
 /// What edit mode buttons do to the selected nodes.
 #[derive(Debug, Clone, Copy)]
@@ -51,6 +254,7 @@ pub fn create_canvas(
     edit: bool,
     dark: bool,
     dirty: Arc<AtomicBool>,
+    space_pan: Arc<SpacePanState>,
     window: &mut Window,
     cx: &mut Context<FlowCanvas>,
 ) -> FlowCanvas {
@@ -77,6 +281,7 @@ pub fn create_canvas(
         .plugin(BackgroundPlugin::new())
         .plugin(SelectionPlugin::new())
         .plugin(ViewportPlugin::new())
+        .plugin(SpacePanPlugin::new(space_pan))
         .plugin(GraphPlugin::new())
         .plugin(FitAllGraphPlugin::new())
         .plugin(ZoomControlsPlugin::new())
@@ -674,4 +879,248 @@ pub fn undo(canvas: &mut FlowCanvas, cx: &mut Context<FlowCanvas>) {
 /// Redoes the last undone canvas command.
 pub fn redo(canvas: &mut FlowCanvas, cx: &mut Context<FlowCanvas>) {
     canvas.dispatch_redo(cx);
+}
+
+#[cfg(test)]
+mod space_pan_tests {
+    use std::sync::Arc;
+
+    use ferrum_flow::plugin_testing::PluginTestHarness;
+    use ferrum_flow::{EventResult, FlowEvent, InputEvent, Interaction, InteractionResult, Plugin};
+    use gpui::{
+        KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent,
+        MouseMoveEvent, MouseUpEvent, Point, px,
+    };
+
+    use super::{
+        GraphPlugin, MinimapPlugin, NestedNodeDragPlugin, SelectionPlugin, SpacePanCursor,
+        SpacePanPlugin, SpacePanState, SpacePanning, ZoomControlsPlugin,
+    };
+
+    fn keystroke(key: &str) -> Keystroke {
+        Keystroke {
+            modifiers: Modifiers::default(),
+            key: key.to_string(),
+            key_char: None,
+        }
+    }
+
+    fn key_down(key: &str) -> FlowEvent {
+        FlowEvent::Input(InputEvent::KeyDown(KeyDownEvent {
+            keystroke: keystroke(key),
+            is_held: false,
+            prefer_character_input: false,
+        }))
+    }
+
+    fn key_up(key: &str) -> FlowEvent {
+        FlowEvent::Input(InputEvent::KeyUp(KeyUpEvent {
+            keystroke: keystroke(key),
+        }))
+    }
+
+    fn key_down_with_modifiers(key: &str, modifiers: Modifiers) -> FlowEvent {
+        FlowEvent::Input(InputEvent::KeyDown(KeyDownEvent {
+            keystroke: Keystroke {
+                modifiers,
+                key: key.to_string(),
+                key_char: None,
+            },
+            is_held: false,
+            prefer_character_input: false,
+        }))
+    }
+
+    fn mouse_down(button: MouseButton, x: f32, y: f32) -> FlowEvent {
+        FlowEvent::Input(InputEvent::MouseDown(MouseDownEvent {
+            button,
+            position: Point::new(px(x), px(y)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        }))
+    }
+
+    fn plugin_and_state() -> (SpacePanPlugin, Arc<SpacePanState>) {
+        let state = Arc::new(SpacePanState::new());
+        (SpacePanPlugin::new(Arc::clone(&state)), state)
+    }
+
+    #[test]
+    fn space_tracks_held_state_and_sets_grab_cursor() {
+        let mut harness = PluginTestHarness::default();
+        let (mut plugin, state) = plugin_and_state();
+
+        assert!(matches!(
+            harness.run_event(&mut plugin, key_down("space")),
+            EventResult::Stop
+        ));
+        assert!(state.is_space_held());
+        assert_eq!(state.cursor(), SpacePanCursor::Grab);
+        assert!(!harness.interaction.is_some());
+        let notifications = harness.notify_count();
+
+        harness.run_event(&mut plugin, key_down("space"));
+        assert_eq!(harness.notify_count(), notifications);
+
+        assert!(matches!(
+            harness.run_event(&mut plugin, key_up("space")),
+            EventResult::Stop
+        ));
+        assert!(!state.is_space_held());
+        assert_eq!(state.cursor(), SpacePanCursor::Default);
+    }
+
+    #[test]
+    fn space_left_down_pans_and_space_left_up_does_not() {
+        let mut harness = PluginTestHarness::default();
+        let (mut plugin, state) = plugin_and_state();
+        harness.run_event(&mut plugin, key_down("space"));
+
+        assert!(matches!(
+            harness.run_event(&mut plugin, mouse_down(MouseButton::Left, 100.0, 100.0)),
+            EventResult::Stop
+        ));
+        assert!(state.is_space_held());
+        assert_eq!(state.cursor(), SpacePanCursor::Grabbing);
+        assert!(harness.interaction.is_some());
+
+        harness.run_event(&mut plugin, key_up("space"));
+        assert!(!state.is_space_held());
+        assert_eq!(state.cursor(), SpacePanCursor::Grabbing);
+
+        let mut harness = PluginTestHarness::default();
+        let (mut plugin, state) = plugin_and_state();
+        harness.run_event(&mut plugin, key_down("space"));
+        harness.run_event(&mut plugin, key_up("space"));
+        assert!(matches!(
+            harness.run_event(&mut plugin, mouse_down(MouseButton::Left, 100.0, 100.0)),
+            EventResult::Continue
+        ));
+        assert!(!harness.interaction.is_some());
+        assert_eq!(state.cursor(), SpacePanCursor::Default);
+    }
+
+    #[test]
+    fn space_panning_drags_the_viewport_and_undoes() {
+        let mut harness = PluginTestHarness::default();
+        let (mut plugin, state) = plugin_and_state();
+        harness.run_event(&mut plugin, key_down("space"));
+        harness.run_event(&mut plugin, mouse_down(MouseButton::Left, 100.0, 100.0));
+
+        let start = harness.viewport.offset();
+        let mut panning = SpacePanning {
+            start_mouse: Point::new(px(100.0), px(100.0)),
+            start_offset: start,
+            state: Arc::clone(&state),
+        };
+        let moved = MouseMoveEvent {
+            position: Point::new(px(140.0), px(160.0)),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: Modifiers::default(),
+        };
+        harness.with_plugin_context(|ctx| {
+            assert!(matches!(
+                panning.on_mouse_move(&moved, ctx),
+                InteractionResult::Continue
+            ));
+        });
+        assert_eq!(
+            harness.viewport.offset(),
+            Point::new(start.x + px(40.0), start.y + px(60.0))
+        );
+
+        let up = MouseUpEvent {
+            button: MouseButton::Left,
+            position: Point::new(px(140.0), px(160.0)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+        };
+        harness.with_plugin_context(|ctx| {
+            assert!(matches!(
+                panning.on_mouse_up(&up, ctx),
+                InteractionResult::End
+            ));
+        });
+        assert_eq!(state.cursor(), SpacePanCursor::Grab);
+        assert_eq!(
+            harness.viewport.offset(),
+            Point::new(start.x + px(40.0), start.y + px(60.0))
+        );
+
+        harness.with_plugin_context(|ctx| ctx.undo());
+        assert_eq!(harness.viewport.offset(), start);
+    }
+
+    #[test]
+    fn hover_suppression_and_modified_space_do_not_disarm_pan() {
+        let mut harness = PluginTestHarness::default();
+        let (mut plugin, state) = plugin_and_state();
+        harness.run_event(&mut plugin, key_down("space"));
+
+        // GPUI reports Hover(false) after a key press (keyboard modality); it must not clear pan.
+        assert!(matches!(
+            harness.run_event(&mut plugin, FlowEvent::Input(InputEvent::Hover(false))),
+            EventResult::Continue
+        ));
+        assert!(state.is_space_held());
+        assert_eq!(state.cursor(), SpacePanCursor::Grab);
+
+        // Right button never pans even while Space is held.
+        assert!(matches!(
+            harness.run_event(&mut plugin, mouse_down(MouseButton::Right, 50.0, 50.0)),
+            EventResult::Continue
+        ));
+        assert!(!harness.interaction.is_some());
+
+        // Space + left still starts panning after hover was suppressed.
+        assert!(matches!(
+            harness.run_event(&mut plugin, mouse_down(MouseButton::Left, 50.0, 50.0)),
+            EventResult::Stop
+        ));
+        assert!(harness.interaction.is_some());
+
+        // Modified Space is not a pan modifier.
+        let (mut plugin, state) = plugin_and_state();
+        assert!(matches!(
+            harness.run_event(
+                &mut plugin,
+                key_down_with_modifiers(
+                    "space",
+                    Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    }
+                )
+            ),
+            EventResult::Continue
+        ));
+        assert!(!state.is_space_held());
+    }
+
+    #[test]
+    fn space_plugin_outranks_scene_plugins_and_defers_to_overlays() {
+        let (plugin, _) = plugin_and_state();
+        let space_pan = plugin.priority();
+        for scene in [
+            SelectionPlugin::new().priority(),
+            GraphPlugin::new().priority(),
+            NestedNodeDragPlugin::new().priority(),
+        ] {
+            assert!(space_pan > scene);
+        }
+        assert!(space_pan < ZoomControlsPlugin::new().priority());
+        assert!(space_pan < MinimapPlugin::new().priority());
+    }
+
+    #[test]
+    fn cursor_values_map_to_hand_cursors() {
+        assert_eq!(SpacePanCursor::from_u8(0), SpacePanCursor::Default);
+        assert_eq!(SpacePanCursor::from_u8(1), SpacePanCursor::Grab);
+        assert_eq!(SpacePanCursor::from_u8(2), SpacePanCursor::Grabbing);
+        assert_eq!(SpacePanCursor::from_u8(9), SpacePanCursor::Default);
+        assert!(SpacePanCursor::Default.cursor_style().is_none());
+        assert!(SpacePanCursor::Grab.cursor_style().is_some());
+        assert!(SpacePanCursor::Grabbing.cursor_style().is_some());
+    }
 }
