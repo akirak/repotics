@@ -119,6 +119,8 @@
                     wrapProgram $out/bin/repotics \
                       --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath runtimeLibs}
                   '';
+
+                  REPOTICS_LINEAR_CLIENT_ID = "a36d05c3243b8adf9172d9bc97bcdb4f";
                 }
               );
 

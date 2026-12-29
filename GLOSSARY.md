@@ -379,3 +379,49 @@ _Avoid_: workspace file, data file
 **Manifest**:
 The list of the files a render for a Claude artifact holds, with each file's layer, size and hash, and the Renderizr version that built its runtime. The layers are the shell (the page that loads the rest), the runtime, the documentation runtime, the workspace payloads and the branding.
 _Avoid_: index, file list
+
+### Linear integration
+
+**Linear workspace**:
+The tenant in linear.app that a **Linear connection** signs in to. Always qualified: a bare workspace is a **Workspace**.
+_Avoid_: account, organization, workspace (unqualified)
+
+**Linear project**:
+A project in a **Linear workspace** that a **Project** can associate with. Always qualified: a bare project is a **Project**.
+_Avoid_: project (unqualified), team
+
+**Linear connection**:
+The signed-in authorization from Repotics to one **Linear workspace**. Repotics holds one **Linear connection** at a time.
+_Avoid_: Linear account, Linear login, Linear integration
+
+**Linear project association**:
+A link from a **Project** to a **Linear project**. A **Project** has zero or more **Linear project association**s.
+_Avoid_: binding, mapping, Linear link
+
+**Linear tab**:
+The **Header** page tab that shows the **Linear board** and where the user manages the issues of a **Project**'s **Linear project association**s. It is present only while a **Linear connection** exists and the **Project** has at least one **Linear project association**.
+_Avoid_: issues tab, Linear page, integration tab
+
+**Issue**:
+A work item in a **Linear workspace**, owned by a team that defines its workflow and optionally grouped into a **Linear project**. The **Linear tab** lists and edits the **Issue**s of a **Project**'s **Linear project association**s.
+_Avoid_: ticket, task, Linear issue
+
+**Workflow state**:
+A status an **Issue** carries in its team's workflow, such as Todo or In Progress. Each team defines its own ordered set.
+_Avoid_: status, column (the board's drawing of a workflow state), stage
+
+**Linear board**:
+The board in the **Linear tab** that groups **Issue**s into one column per **Workflow state**. Selecting an **Issue** opens the **Issue dialog**.
+_Avoid_: Trello board, Kanban board, issue list
+
+**Issue dialog**:
+The in-window dialog that shows one **Issue**'s details, its read-only comments and its editable fields, with Save, Cancel and Close actions.
+_Avoid_: issue modal, issue detail pane, issue panel
+
+**Linear card**:
+The card on the **Dashboard** that summarises a **Project**'s Linear integration: its **Linear connection**, its **Linear project association**s and when issues were last fetched. When the integration is not set up it shows the call to action that opens the **Linear configuration dialog**.
+_Avoid_: Linear section, integration card, Linear settings card
+
+**Linear configuration dialog**:
+The in-window dialog opened from the **Linear card** where the user signs in or out, reloads the **Linear workspace**'s projects and selects the **Project**'s **Linear project association**s.
+_Avoid_: configuration modal, Linear settings dialog, setup modal

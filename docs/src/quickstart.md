@@ -30,7 +30,7 @@ From there, the workbench surfaces its own navigation and commands:
 
 - **Quick open** (`Ctrl+P` on Linux, `Cmd+P` on macOS): jump to project files, **View**s, documentation sections and ADRs; workspace ADRs open in Documentation at the workspace entry's *ADRs* child and Project ADRs at their project directory location.
 - **Command palette** (`Ctrl+Shift+P` on Linux, `Cmd+Shift+P` on macOS): search and run any available **Application command**.
-- **Header tabs** (`Ctrl+Tab` / `Ctrl+Shift+Tab` on Linux, `Cmd+Option+Right` / `Cmd+Option+Left` on macOS): cycle through Dashboard, C4, Documentation and the open document tabs, wrapping at either end.
+- **Header tabs** (`Ctrl+Tab` / `Ctrl+Shift+Tab` on Linux, `Cmd+Option+Right` / `Cmd+Option+Left` on macOS): cycle through Dashboard, C4, Documentation, Linear when configured, and the open document tabs, wrapping at either end.
 - **Close tab** (`Ctrl+W` on Linux, `Cmd+W` on macOS): close the active document tab.
 - **Open with editor** (`Ctrl+E` on Linux, `Cmd+E` on macOS): the *Open with editor* icon button in the **Document header**, *Open with editor* in the **Edit menu** or the **Command palette** opens the displayed document's source file; *Open workspace file with editor* in the **File menu** opens the loaded **Workspace file** from any page. Repotics launches the configured editor and does not reload the file, so select the workspace file or reopen the project to see external changes.
 - **Menu bar**: **File**, **Edit**, **View** (plus **Help** on Linux or **Repotics** on macOS) list every operation and its availability.
@@ -43,4 +43,4 @@ From there, the workbench surfaces its own navigation and commands:
 
   The `editor` value may include flags, such as `emacsclient -c` or `code --wait`. If it is omitted, Repotics uses `$EDITOR`.
 
-Run `repotics --help` to see startup flags such as `--page` (`adrs` and `decisions` open ADRs in Documentation), `--view`, `--edit`, `--theme`, and `-w`.
+Run `repotics --help` to see startup flags such as `--page` (`adrs` and `decisions` open ADRs in Documentation, `linear` opens the Linear tab when configured), `--view`, `--edit`, `--theme`, and `-w`.

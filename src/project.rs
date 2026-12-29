@@ -1210,7 +1210,7 @@ fn valid_split_share(share: f32) -> bool {
     share.is_finite() && share > 0.0 && share < 1.0
 }
 
-fn project_store_key(project: &Path) -> String {
+pub(crate) fn project_store_key(project: &Path) -> String {
     project.to_string_lossy().into_owned()
 }
 
@@ -1233,7 +1233,7 @@ pub(crate) fn visited_document_exists(project: &Path, document: &VisitedDocument
     }
 }
 
-fn canonical_project(path: &Path) -> Option<PathBuf> {
+pub(crate) fn canonical_project(path: &Path) -> Option<PathBuf> {
     if !path.is_dir() {
         return None;
     }

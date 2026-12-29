@@ -127,6 +127,7 @@ pub(crate) fn menus(platform: MenuPlatform) -> Vec<AppMenu> {
             MenuEntry::Command(ApplicationCommand::Dashboard),
             MenuEntry::Command(ApplicationCommand::Diagrams),
             MenuEntry::Command(ApplicationCommand::Documentation),
+            MenuEntry::Command(ApplicationCommand::Linear),
             MenuEntry::Command(ApplicationCommand::WorkspaceAdrs),
             MenuEntry::Separator,
             MenuEntry::Command(ApplicationCommand::ToggleTheme),

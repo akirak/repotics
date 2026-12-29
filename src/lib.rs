@@ -7,6 +7,7 @@ pub mod diagram;
 mod document;
 mod document_view;
 pub mod layout;
+pub mod linear;
 mod menu;
 pub mod model;
 pub mod project;

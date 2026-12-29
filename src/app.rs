@@ -5,8 +5,8 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -51,6 +51,12 @@ use crate::{
     },
     diagram::{self, AlignKind, DistributeKind},
     document, document_view,
+    linear::{
+        self, ColumnIssues, IssueCreateInput, IssueQuery, IssueUpdateInput, LinearAssociations,
+        LinearClient, LinearComment, LinearCredentials, LinearError, LinearIssue, LinearMetadata,
+        LinearProject, LinearProjectAssociation, LinearTeam, LinearUser, StateKey, WorkflowState,
+        active_members, default_state, priority_choices, sorted_states,
+    },
     menu::{self, MenuEntry, MenuPlatform},
     model::{Decision, DocSection, ElementKind, LoadedWorkspace, ResolvedView, ViewType},
     project::{
@@ -142,6 +148,7 @@ pub enum AppPage {
     Dashboard,
     Diagrams,
     Documentation,
+    Linear,
     ClosableTab,
 }
 
@@ -151,6 +158,7 @@ impl AppPage {
             Self::Dashboard => "dashboard",
             Self::Diagrams => "diagrams",
             Self::Documentation => "docs",
+            Self::Linear => "linear",
             Self::ClosableTab => "tab",
         }
     }
@@ -180,6 +188,7 @@ pub enum StartupPage {
     Diagrams,
     Documentation,
     Adrs,
+    Linear,
 }
 
 impl StartupPage {
@@ -189,6 +198,7 @@ impl StartupPage {
             "diagrams" | "views" => Some(Self::Diagrams),
             "docs" | "documentation" => Some(Self::Documentation),
             "adrs" | "decisions" => Some(Self::Adrs),
+            "linear" => Some(Self::Linear),
             _ => None,
         }
     }
@@ -204,6 +214,92 @@ pub struct StartupOptions {
     pub edit: bool,
     pub dark: bool,
     pub editor: Option<String>,
+}
+
+enum LinearLoad<T> {
+    Idle,
+    Loading,
+    Loaded(T),
+    Failed(String),
+}
+
+#[derive(Default)]
+struct LinearBoardState {
+    columns: Vec<LinearColumnState>,
+    loading: bool,
+    error: Option<String>,
+    project_filter: Option<String>,
+    mine_only: bool,
+}
+
+struct LinearColumnState {
+    key: StateKey,
+    label: String,
+    issues: Vec<LinearIssue>,
+    has_more: bool,
+    end_cursor: Option<String>,
+    loading_more: bool,
+    error: Option<String>,
+}
+
+struct PendingLinearSwitch {
+    credentials: LinearCredentials,
+    remove_count: usize,
+    current_workspace: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LinearFormSnapshot {
+    title: String,
+    description: String,
+    project: Option<String>,
+    team: Option<String>,
+    state: Option<String>,
+    assignee: Option<String>,
+    priority: i32,
+}
+
+enum LinearDialogMode {
+    Edit {
+        issue: LinearIssue,
+        project_name: Option<String>,
+        team_name: String,
+        team_states: Vec<WorkflowState>,
+        team_members: Vec<LinearUser>,
+    },
+    Create {
+        projects: Vec<(String, String)>,
+        metadata: LinearMetadata,
+    },
+}
+
+enum LinearMutation {
+    Create {
+        input: IssueCreateInput,
+    },
+    Update {
+        issue_id: String,
+        input: IssueUpdateInput,
+    },
+}
+
+struct LinearIssueDialog {
+    mode: LinearDialogMode,
+    title_input: Entity<TextInput>,
+    description_input: Entity<TextInput>,
+    selected_project: Option<String>,
+    selected_team: Option<String>,
+    selected_state: Option<String>,
+    selected_assignee: Option<String>,
+    selected_priority: i32,
+    initial: LinearFormSnapshot,
+    comments: Vec<LinearComment>,
+    comments_loading: bool,
+    comments_error: Option<String>,
+    comments_generation: u64,
+    saving: bool,
+    confirm_discard: bool,
+    _subscriptions: Vec<Subscription>,
 }
 
 /// The root view of the Repotics desktop application.
@@ -270,6 +366,19 @@ pub struct RepoticsApp {
     about_generation: u64,
     overview_open: bool,
     overview_generation: u64,
+    linear_associations: LinearAssociations,
+    linear_connection: Option<LinearCredentials>,
+    linear_epoch: Arc<AtomicU64>,
+    linear_store_lock: Arc<Mutex<()>>,
+    linear_metadata: LinearLoad<LinearMetadata>,
+    linear_metadata_generation: u64,
+    linear_board: LinearBoardState,
+    linear_board_generation: u64,
+    linear_dialog: Option<LinearIssueDialog>,
+    linear_dialog_generation: u64,
+    linear_switch: Option<PendingLinearSwitch>,
+    linear_signing_in: bool,
+    linear_configuration_open: bool,
     menus_dirty: bool,
     toaster: Entity<Toaster>,
 }
@@ -332,6 +441,10 @@ impl RepoticsApp {
                 dark,
                 ..Default::default()
             }
+        };
+        let (linear_connection, linear_load_error) = match linear::credentials::load() {
+            Ok(credentials) => (credentials, None),
+            Err(error) => (None, Some(error.message())),
         };
         let mut app = Self {
             startup,
@@ -396,10 +509,31 @@ impl RepoticsApp {
             about_generation: 0,
             overview_open: false,
             overview_generation: 0,
+            linear_associations: LinearAssociations::open(),
+            linear_connection,
+            linear_epoch: Arc::new(AtomicU64::new(0)),
+            linear_store_lock: Arc::new(Mutex::new(())),
+            linear_metadata: LinearLoad::Idle,
+            linear_metadata_generation: 0,
+            linear_board: LinearBoardState::default(),
+            linear_board_generation: 0,
+            linear_dialog: None,
+            linear_dialog_generation: 0,
+            linear_switch: None,
+            linear_signing_in: false,
+            linear_configuration_open: false,
             menus_dirty: false,
             toaster,
         };
         project_index::prune_application_orphans();
+        if let Some(error) = linear_load_error {
+            log::warn!("Could not unlock Linear credentials: {error}");
+            app.notify(
+                format!("Could not unlock Linear credentials: {error}"),
+                Severity::Danger,
+                cx,
+            );
+        }
         window.focus(&app.root_focus, cx);
         if let Some(project_dir) = options.project {
             app.open_project(
@@ -458,6 +592,12 @@ impl RepoticsApp {
         self.startup_error = None;
         self.clear_workspace_state(cx);
         self.project_dir = Some(project_dir.clone());
+        self.linear_board = LinearBoardState::default();
+        self.linear_board_generation = self.linear_board_generation.wrapping_add(1);
+        self.linear_dialog_generation = self.linear_dialog_generation.wrapping_add(1);
+        self.linear_dialog = None;
+        self.linear_switch = None;
+        self.linear_configuration_open = false;
         self.workspace_files = project::discover_workspace_files(&project_dir);
         self.page = AppPage::Dashboard;
         self.tab_strip_scroll.set_offset(point(px(0.0), px(0.0)));
@@ -515,8 +655,16 @@ impl RepoticsApp {
         }
         if !workspace_loaded {
             self.apply_project_page_request(requested_page, cx);
-            self.sync_menus(cx);
         }
+        if self.page == AppPage::Linear {
+            self.start_linear_board_refresh(cx);
+        } else if self.page == AppPage::Dashboard
+            && self.linear_connection.is_some()
+            && matches!(self.linear_metadata, LinearLoad::Idle)
+        {
+            self.start_linear_metadata_refresh(cx);
+        }
+        self.sync_menus(cx);
         cx.notify();
     }
 
@@ -525,6 +673,11 @@ impl RepoticsApp {
         requested_page: Option<StartupPage>,
         cx: &mut Context<Self>,
     ) {
+        if requested_page == Some(StartupPage::Linear) && self.has_linear_tab() {
+            self.active_closable_tab = None;
+            self.page = AppPage::Linear;
+            return;
+        }
         let requested_docs = matches!(
             requested_page,
             Some(StartupPage::Documentation | StartupPage::Adrs)
@@ -645,6 +798,7 @@ impl RepoticsApp {
                     requested_page,
                     project_has_docs,
                     project_has_adrs,
+                    self.has_linear_tab(),
                 );
                 let view_key = requested_view
                     .filter(|key| workspace.view(key).is_some())
@@ -1028,7 +1182,7 @@ impl RepoticsApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.about_open || self.overview_open {
+        if self.about_open || self.overview_open || self.linear_modal_open() {
             return;
         }
         self.close_overlays(window, cx);
@@ -1045,7 +1199,7 @@ impl RepoticsApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.about_open || self.overview_open {
+        if self.about_open || self.overview_open || self.linear_modal_open() {
             return;
         }
         self.close_overlays(window, cx);
@@ -1164,6 +1318,7 @@ impl RepoticsApp {
             ApplicationCommand::Documentation => {
                 self.page != AppPage::Documentation && self.has_reader_documents()
             }
+            ApplicationCommand::Linear => self.has_linear_tab() && self.page != AppPage::Linear,
             ApplicationCommand::WorkspaceAdrs => {
                 self.workspace
                     .as_ref()
@@ -1204,7 +1359,7 @@ impl RepoticsApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.about_open || self.overview_open {
+        if self.about_open || self.overview_open || self.linear_modal_open() {
             return;
         }
         match command {
@@ -1234,6 +1389,7 @@ impl RepoticsApp {
             ApplicationCommand::DoneEditing | ApplicationCommand::EditLayout => {
                 self.toggle_edit_mode(window, cx)
             }
+            ApplicationCommand::Linear => self.select_page(AppPage::Linear, window, cx),
             ApplicationCommand::OpenDirectory => self.choose_project_directory(window, cx),
             ApplicationCommand::OpenWithEditor => self.open_current_document_with_editor(cx),
             ApplicationCommand::OpenWorkspaceFileWithEditor => {
@@ -1494,7 +1650,10 @@ impl RepoticsApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.about_open || self.overview_open || !self.is_application_command_available(command)
+        if self.about_open
+            || self.overview_open
+            || self.linear_modal_open()
+            || !self.is_application_command_available(command)
         {
             return;
         }
@@ -1536,7 +1695,12 @@ impl RepoticsApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.palette_open || self.quick_open_open || self.about_open || self.overview_open {
+        if self.palette_open
+            || self.quick_open_open
+            || self.about_open
+            || self.overview_open
+            || self.linear_modal_open()
+        {
             return;
         }
         if !self.is_palette_command_available(command) {
@@ -1574,7 +1738,7 @@ impl RepoticsApp {
     }
 
     fn open_about_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.about_open || self.overview_open {
+        if self.about_open || self.overview_open || self.linear_modal_open() {
             return;
         }
         self.close_overlays(window, cx);
@@ -1584,7 +1748,7 @@ impl RepoticsApp {
     }
 
     fn open_overview_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.about_open || self.overview_open {
+        if self.about_open || self.overview_open || self.linear_modal_open() {
             return;
         }
         self.close_overlays(window, cx);
@@ -1594,7 +1758,7 @@ impl RepoticsApp {
     }
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.about_open || self.overview_open {
+        if self.about_open || self.overview_open || self.linear_modal_open() {
             return;
         }
         if self.quick_open_open {
@@ -1637,7 +1801,7 @@ impl RepoticsApp {
     }
 
     fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.about_open || self.overview_open {
+        if self.about_open || self.overview_open || self.linear_modal_open() {
             return;
         }
         if self.palette_open {
@@ -1872,7 +2036,11 @@ impl RepoticsApp {
     }
 
     fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.about_open || self.overview_open || self.project_dir.is_none() {
+        if self.about_open
+            || self.overview_open
+            || self.linear_modal_open()
+            || self.project_dir.is_none()
+        {
             return;
         }
         if self.palette_open {
@@ -2034,6 +2202,7 @@ impl RepoticsApp {
         let requested_page = match self.page {
             AppPage::Documentation | AppPage::ClosableTab => Some(StartupPage::Documentation),
             AppPage::Diagrams => Some(StartupPage::Diagrams),
+            AppPage::Linear => Some(StartupPage::Linear),
             AppPage::Dashboard => None,
         };
         self.load_selected_workspace(path, requested_page, None, false, window, cx);
@@ -2612,6 +2781,7 @@ impl RepoticsApp {
             AppPage::Dashboard => true,
             AppPage::Diagrams => self.workspace.is_some(),
             AppPage::Documentation => self.has_reader_documents(),
+            AppPage::Linear => self.has_linear_tab(),
             AppPage::ClosableTab => false,
         };
         if !available {
@@ -2635,6 +2805,15 @@ impl RepoticsApp {
         self.page = page;
         if page == AppPage::Documentation {
             self.reconcile_documentation_state(cx);
+        }
+        if page == AppPage::Linear {
+            self.start_linear_board_refresh(cx);
+        }
+        if page == AppPage::Dashboard
+            && self.linear_connection.is_some()
+            && matches!(self.linear_metadata, LinearLoad::Idle)
+        {
+            self.start_linear_metadata_refresh(cx);
         }
         if page == AppPage::Diagrams && self.canvas.is_none() {
             let key = self.current_view.clone();
@@ -3655,6 +3834,9 @@ impl RepoticsApp {
         if self.has_reader_documents() {
             tabs.push(HeaderTab::Page(AppPage::Documentation));
         }
+        if self.has_linear_tab() {
+            tabs.push(HeaderTab::Page(AppPage::Linear));
+        }
         tabs.extend(
             self.closable_tabs
                 .tabs(project)
@@ -4588,6 +4770,9 @@ impl RepoticsApp {
         }
         if has_docs {
             tab_entries.push(("docs", ApplicationCommand::Documentation));
+        }
+        if self.has_linear_tab() {
+            tab_entries.push(("linear", ApplicationCommand::Linear));
         }
         let mut tab_items: Vec<AnyElement> = tab_entries
             .into_iter()
@@ -6376,16 +6561,36 @@ impl RepoticsApp {
             return div()
                 .size_full()
                 .flex()
-                .items_center()
-                .justify_center()
-                .p_8()
+                .flex_col()
                 .child(
-                    EmptyState::new(
-                        "no-workspace-files",
-                        IconName::FolderOpen,
-                        "No workspace files in this project",
-                    )
-                    .body("This project has no workspace.json or *.dsl file yet."),
+                    ScrollArea::new("dashboard-empty-scroll")
+                        .vertical()
+                        .flex_1()
+                        .min_h_0()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(860.0))
+                                .mx_auto()
+                                .px(px(32.0))
+                                .py(px(32.0))
+                                .flex()
+                                .flex_col()
+                                .gap_8()
+                                .child(
+                                    div().py(px(24.0)).flex().justify_center().child(
+                                        EmptyState::new(
+                                            "no-workspace-files",
+                                            IconName::FolderOpen,
+                                            "No workspace files in this project",
+                                        )
+                                        .body(
+                                            "This project has no workspace.json or *.dsl file yet.",
+                                        ),
+                                    ),
+                                )
+                                .child(self.dashboard_linear_section(cx)),
+                        ),
                 )
                 .into_any_element();
         }
@@ -6424,20 +6629,31 @@ impl RepoticsApp {
             }
             return page
                 .child(
-                    div()
+                    ScrollArea::new("dashboard-error-scroll")
+                        .vertical()
                         .flex_1()
                         .min_h_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .p_8()
                         .child(
-                            ErrorView::new(
-                                "workspace-load-error",
-                                IconName::TriangleAlert,
-                                "Could not open workspace",
-                            )
-                            .detail(error.clone()),
+                            div()
+                                .w_full()
+                                .max_w(px(860.0))
+                                .mx_auto()
+                                .px(px(32.0))
+                                .py(px(32.0))
+                                .flex()
+                                .flex_col()
+                                .gap_8()
+                                .child(
+                                    div().py(px(24.0)).flex().justify_center().child(
+                                        ErrorView::new(
+                                            "workspace-load-error",
+                                            IconName::TriangleAlert,
+                                            "Could not open workspace",
+                                        )
+                                        .detail(error.clone()),
+                                    ),
+                                )
+                                .child(self.dashboard_linear_section(cx)),
                         ),
                 )
                 .into_any_element();
@@ -6455,10 +6671,26 @@ impl RepoticsApp {
             return div()
                 .size_full()
                 .flex()
-                .items_center()
-                .justify_center()
-                .p_8()
-                .child(empty)
+                .flex_col()
+                .child(
+                    ScrollArea::new("dashboard-empty-scroll")
+                        .vertical()
+                        .flex_1()
+                        .min_h_0()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(860.0))
+                                .mx_auto()
+                                .px(px(32.0))
+                                .py(px(32.0))
+                                .flex()
+                                .flex_col()
+                                .gap_8()
+                                .child(div().py(px(24.0)).flex().justify_center().child(empty))
+                                .child(self.dashboard_linear_section(cx)),
+                        ),
+                )
                 .into_any_element();
         };
         let title = workspace_display_name(workspace, Some(project));
@@ -6527,7 +6759,8 @@ impl RepoticsApp {
                             .flex_col()
                             .gap_8()
                             .child(meta)
-                            .child(counts),
+                            .child(counts)
+                            .child(self.dashboard_linear_section(cx)),
                     ),
             )
             .into_any_element()
@@ -6984,12 +7217,14 @@ fn choose_initial_page(
     requested: Option<StartupPage>,
     project_has_docs: bool,
     project_has_adrs: bool,
+    linear_available: bool,
 ) -> AppPage {
     let has_docs = !workspace.sections.is_empty() || project_has_docs;
     let has_adrs = !workspace.decisions.is_empty() || project_has_adrs;
     let documents_available = has_docs || has_adrs;
     match requested {
         Some(StartupPage::Dashboard) => AppPage::Dashboard,
+        Some(StartupPage::Linear) if linear_available => AppPage::Linear,
         Some(StartupPage::Diagrams) if !workspace.views.is_empty() => AppPage::Diagrams,
         Some(StartupPage::Documentation | StartupPage::Adrs) if documents_available => {
             AppPage::Documentation
@@ -7242,8 +7477,2779 @@ impl RepoticsApp {
             .when(self.about_open, |frame| {
                 frame.child(self.about_dialog_overlay(cx))
             })
+            .when(
+                self.linear_configuration_open
+                    && self.linear_switch.is_none()
+                    && self.linear_dialog.is_none(),
+                |frame| frame.child(self.linear_configuration_dialog_overlay(cx)),
+            )
+            .when(self.linear_switch.is_some(), |frame| {
+                frame.child(self.linear_switch_dialog_overlay(cx))
+            })
+            .when(self.linear_dialog.is_some(), |frame| {
+                frame.child(self.linear_issue_dialog_overlay(cx))
+            })
             .child(ToastViewport::new("toasts", &self.toaster))
             .into_any_element()
+    }
+}
+
+impl RepoticsApp {
+    fn has_linear_tab(&self) -> bool {
+        let Some(project) = self.project_dir.as_deref() else {
+            return false;
+        };
+        let Some(connection) = self.linear_connection.as_ref() else {
+            return false;
+        };
+        self.linear_associations
+            .associations_for_workspace(project, &connection.workspace_id)
+            .next()
+            .is_some()
+    }
+
+    fn linear_modal_open(&self) -> bool {
+        self.linear_configuration_open
+            || self.linear_dialog.is_some()
+            || self.linear_switch.is_some()
+    }
+
+    fn open_linear_configuration_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.linear_configuration_open {
+            return;
+        }
+        self.linear_configuration_open = true;
+        if self.linear_connection.is_some() && matches!(self.linear_metadata, LinearLoad::Idle) {
+            self.start_linear_metadata_refresh(cx);
+        }
+        cx.notify();
+    }
+
+    fn close_linear_configuration_dialog(&mut self, cx: &mut Context<Self>) {
+        self.linear_configuration_open = false;
+        cx.notify();
+    }
+
+    fn record_linear_issues_fetched(&mut self, project: &Path) {
+        let timestamp = linear::credentials::unix_now();
+        if let Err(error) = self
+            .linear_associations
+            .set_last_issues_fetched_at(project, timestamp)
+        {
+            log::warn!("Could not record Linear issue fetch time: {error:#}");
+        }
+    }
+
+    fn linear_metadata_loaded(&self) -> Option<&LinearMetadata> {
+        match &self.linear_metadata {
+            LinearLoad::Loaded(metadata) => Some(metadata),
+            _ => None,
+        }
+    }
+
+    fn linear_associations_for_current(&self) -> Vec<LinearProjectAssociation> {
+        let (Some(project), Some(connection)) =
+            (self.project_dir.as_deref(), self.linear_connection.as_ref())
+        else {
+            return Vec::new();
+        };
+        self.linear_associations
+            .associations_for_workspace(project, &connection.workspace_id)
+            .cloned()
+            .collect()
+    }
+
+    fn linear_selected_project_ids(&self) -> Vec<String> {
+        let metadata = self.linear_metadata_loaded();
+        let mut ids: Vec<String> = self
+            .linear_associations_for_current()
+            .into_iter()
+            .filter(|association| match metadata {
+                Some(metadata) => metadata
+                    .project(&association.project_id)
+                    .is_some_and(|project| project.archived_at.is_none()),
+                None => true,
+            })
+            .map(|association| association.project_id)
+            .collect();
+        if let Some(filter) = self.linear_board.project_filter.as_ref()
+            && ids.iter().any(|id| id == filter)
+        {
+            ids = vec![filter.clone()];
+        }
+        ids
+    }
+
+    fn apply_linear_credentials(&mut self, credentials: LinearCredentials) {
+        if let Some(current) = &self.linear_connection
+            && current.workspace_id == credentials.workspace_id
+            && current.viewer_id == credentials.viewer_id
+        {
+            self.linear_connection = Some(credentials);
+        }
+    }
+
+    fn apply_linear_metadata(&mut self, metadata: LinearMetadata) {
+        if let Some(workspace_id) = self
+            .linear_connection
+            .as_ref()
+            .map(|connection| connection.workspace_id.clone())
+        {
+            let projects: Vec<(String, String)> = metadata
+                .projects
+                .iter()
+                .filter(|project| project.archived_at.is_none())
+                .map(|project| (project.id.clone(), project.name.clone()))
+                .collect();
+            if let Err(error) = self
+                .linear_associations
+                .update_names(&workspace_id, &projects)
+            {
+                log::warn!("Could not update Linear project names: {error:#}");
+            }
+        }
+        self.linear_metadata = LinearLoad::Loaded(metadata);
+    }
+
+    fn expire_linear_session(&mut self, message: Option<String>, cx: &mut Context<Self>) {
+        self.linear_epoch.fetch_add(1, Ordering::SeqCst);
+        let delete_result = {
+            let _guard = self
+                .linear_store_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            linear::credentials::delete()
+        };
+        if let Err(error) = delete_result {
+            log::warn!(
+                "Could not delete expired Linear credentials: {}",
+                error.message()
+            );
+        }
+        self.linear_connection = None;
+        self.linear_signing_in = false;
+        self.linear_metadata = LinearLoad::Idle;
+        self.linear_metadata_generation = self.linear_metadata_generation.wrapping_add(1);
+        self.linear_board = LinearBoardState::default();
+        self.linear_board_generation = self.linear_board_generation.wrapping_add(1);
+        self.linear_dialog_generation = self.linear_dialog_generation.wrapping_add(1);
+        self.linear_dialog = None;
+        self.linear_switch = None;
+        if self.page == AppPage::Linear {
+            self.page = AppPage::Dashboard;
+            self.active_closable_tab = None;
+            self.edit_mode = false;
+        }
+        self.notify(
+            message.unwrap_or_else(|| "Linear session expired. Sign in again.".to_string()),
+            Severity::Warning,
+            cx,
+        );
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn enforce_linear_page_fallback(&mut self, cx: &mut Context<Self>) {
+        if self.page == AppPage::Linear && !self.has_linear_tab() {
+            self.page = AppPage::Dashboard;
+            self.active_closable_tab = None;
+            self.edit_mode = false;
+            self.linear_board = LinearBoardState::default();
+            self.linear_board_generation = self.linear_board_generation.wrapping_add(1);
+            self.linear_dialog_generation = self.linear_dialog_generation.wrapping_add(1);
+            self.linear_dialog = None;
+            self.sync_menus(cx);
+            cx.notify();
+        }
+    }
+
+    fn start_linear_metadata_refresh(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.linear_metadata, LinearLoad::Loading) {
+            return;
+        }
+        let Some(credentials) = self.linear_connection.clone() else {
+            return;
+        };
+        let generation = self.linear_metadata_generation.wrapping_add(1);
+        self.linear_metadata_generation = generation;
+        self.linear_metadata = LinearLoad::Loading;
+        cx.notify();
+        let epoch = self.linear_epoch.clone();
+        let task_epoch = epoch.clone();
+        let store_lock = self.linear_store_lock.clone();
+        let expected = epoch.load(Ordering::SeqCst);
+        let task = cx.background_spawn(async move {
+            let mut client =
+                LinearClient::new(credentials).with_epoch_guard(task_epoch, expected, store_lock);
+            let result = client.fetch_metadata();
+            let credentials = client.credentials().clone();
+            (result, credentials)
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, credentials) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if epoch.load(Ordering::SeqCst) != expected
+                    || this.linear_metadata_generation != generation
+                {
+                    return;
+                }
+                this.apply_linear_credentials(credentials);
+                match result {
+                    Ok(metadata) => this.apply_linear_metadata(metadata),
+                    Err(LinearError::Cancelled) => return,
+                    Err(LinearError::SessionExpired(message)) => {
+                        this.expire_linear_session(Some(message), cx);
+                        return;
+                    }
+                    Err(LinearError::Other(message)) => {
+                        this.linear_metadata = LinearLoad::Failed(message);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_linear_board_refresh(&mut self, cx: &mut Context<Self>) {
+        let Some(credentials) = self.linear_connection.clone() else {
+            return;
+        };
+        let Some(project) = self.project_dir.clone() else {
+            return;
+        };
+        let fetch_project = project.clone();
+        let associated_ids: Vec<String> = self
+            .linear_associations
+            .associations_for_workspace(&project, &credentials.workspace_id)
+            .map(|association| association.project_id.clone())
+            .collect();
+        if associated_ids.is_empty() {
+            self.linear_board = LinearBoardState::default();
+            return;
+        }
+        let metadata_snapshot = match &self.linear_metadata {
+            LinearLoad::Loaded(metadata) => Some(metadata.clone()),
+            _ => None,
+        };
+        let project_filter = self.linear_board.project_filter.clone();
+        let mine_id = if self.linear_board.mine_only {
+            Some(credentials.viewer_id.clone())
+        } else {
+            None
+        };
+        let generation = self.linear_board_generation.wrapping_add(1);
+        self.linear_board_generation = generation;
+        self.linear_board.columns.clear();
+        self.linear_board.loading = true;
+        self.linear_board.error = None;
+        cx.notify();
+        let epoch = self.linear_epoch.clone();
+        let task_epoch = epoch.clone();
+        let store_lock = self.linear_store_lock.clone();
+        let expected = epoch.load(Ordering::SeqCst);
+        let task = cx.background_spawn(async move {
+            let mut client =
+                LinearClient::new(credentials).with_epoch_guard(task_epoch, expected, store_lock);
+            let outcome: Result<(LinearMetadata, Vec<ColumnIssues>), LinearError> = (|| {
+                let metadata = match metadata_snapshot {
+                    Some(metadata) => metadata,
+                    None => client.fetch_metadata()?,
+                };
+                let mut project_ids: Vec<String> = associated_ids
+                    .into_iter()
+                    .filter(|id| {
+                        metadata
+                            .project(id)
+                            .is_some_and(|project| project.archived_at.is_none())
+                    })
+                    .collect();
+                if project_ids.is_empty() {
+                    return Err(LinearError::Other(
+                        "No associated Linear projects are available.".to_string(),
+                    ));
+                }
+                if let Some(filter) = project_filter.as_ref()
+                    && !filter.is_empty()
+                    && project_ids.iter().any(|id| id == filter)
+                {
+                    project_ids = vec![filter.clone()];
+                }
+                let columns = linear::column_specs(&metadata, &project_ids);
+                if columns.is_empty() {
+                    return Err(LinearError::Other(
+                        "The associated Linear projects have no workflow states.".to_string(),
+                    ));
+                }
+                let pages = client.fetch_board(&project_ids, &columns, mine_id.as_deref())?;
+                Ok((metadata, pages))
+            })(
+            );
+            let credentials = client.credentials().clone();
+            (outcome, credentials)
+        });
+        cx.spawn(async move |this, cx| {
+            let (outcome, credentials) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if epoch.load(Ordering::SeqCst) != expected
+                    || this.linear_board_generation != generation
+                    || this.project_dir.as_deref() != Some(fetch_project.as_path())
+                {
+                    return;
+                }
+                this.apply_linear_credentials(credentials);
+                match outcome {
+                    Ok((metadata, pages)) => {
+                        this.apply_linear_metadata(metadata);
+                        this.linear_board.columns = pages
+                            .into_iter()
+                            .map(|page| LinearColumnState {
+                                key: page.key.clone(),
+                                label: page.key.name,
+                                issues: page.issues,
+                                has_more: page.has_more,
+                                end_cursor: page.end_cursor,
+                                loading_more: false,
+                                error: None,
+                            })
+                            .collect();
+                        this.linear_board.loading = false;
+                        this.linear_board.error = None;
+                        this.record_linear_issues_fetched(&fetch_project);
+                    }
+                    Err(LinearError::Cancelled) => return,
+                    Err(LinearError::SessionExpired(message)) => {
+                        this.expire_linear_session(Some(message), cx);
+                        return;
+                    }
+                    Err(LinearError::Other(message)) => {
+                        this.linear_board.loading = false;
+                        this.linear_board.error = Some(message);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_linear_load_more(&mut self, key: StateKey, cx: &mut Context<Self>) {
+        let Some(column) = self
+            .linear_board
+            .columns
+            .iter()
+            .find(|column| column.key == key)
+        else {
+            return;
+        };
+        if column.loading_more {
+            return;
+        }
+        let Some(cursor) = column.end_cursor.clone() else {
+            return;
+        };
+        let Some(credentials) = self.linear_connection.clone() else {
+            return;
+        };
+        let Some(fetch_project) = self.project_dir.clone() else {
+            return;
+        };
+        let project_ids = self.linear_selected_project_ids();
+        if project_ids.is_empty() {
+            return;
+        }
+        let mine_id = self
+            .linear_board
+            .mine_only
+            .then(|| credentials.viewer_id.clone());
+        let generation = self.linear_board_generation;
+        if let Some(column) = self
+            .linear_board
+            .columns
+            .iter_mut()
+            .find(|column| column.key == key)
+        {
+            column.loading_more = true;
+            column.error = None;
+        }
+        cx.notify();
+        let epoch = self.linear_epoch.clone();
+        let task_epoch = epoch.clone();
+        let store_lock = self.linear_store_lock.clone();
+        let expected = epoch.load(Ordering::SeqCst);
+        let query = IssueQuery {
+            project_ids,
+            state_key: key.clone(),
+            mine_id,
+            after: Some(cursor),
+        };
+        let task = cx.background_spawn(async move {
+            let mut client =
+                LinearClient::new(credentials).with_epoch_guard(task_epoch, expected, store_lock);
+            let result = client.fetch_issue_page(query);
+            let credentials = client.credentials().clone();
+            (result, credentials)
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, credentials) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if epoch.load(Ordering::SeqCst) != expected
+                    || this.linear_board_generation != generation
+                    || this.project_dir.as_deref() != Some(fetch_project.as_path())
+                {
+                    return;
+                }
+                this.apply_linear_credentials(credentials);
+                if let Err(LinearError::SessionExpired(message)) = &result {
+                    let message = message.clone();
+                    this.expire_linear_session(Some(message), cx);
+                    return;
+                }
+                let Some(column) = this
+                    .linear_board
+                    .columns
+                    .iter_mut()
+                    .find(|column| column.key == key)
+                else {
+                    return;
+                };
+                column.loading_more = false;
+                let mut fetched = false;
+                match result {
+                    Ok(page) => {
+                        column.issues.extend(page.issues);
+                        column.has_more = page.has_more;
+                        column.end_cursor = page.end_cursor;
+                        fetched = true;
+                    }
+                    Err(LinearError::Cancelled) => return,
+                    Err(LinearError::Other(message)) => column.error = Some(message),
+                    Err(LinearError::SessionExpired(_)) => return,
+                }
+                if fetched {
+                    this.record_linear_issues_fetched(&fetch_project);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_linear_board_project_filter(&mut self, value: String, cx: &mut Context<Self>) {
+        let filter = if value.trim().is_empty() {
+            None
+        } else {
+            Some(value)
+        };
+        if self.linear_board.project_filter == filter {
+            return;
+        }
+        self.linear_board.project_filter = filter;
+        self.start_linear_board_refresh(cx);
+    }
+
+    fn set_linear_board_mine_only(&mut self, checked: bool, cx: &mut Context<Self>) {
+        if self.linear_board.mine_only == checked {
+            return;
+        }
+        self.linear_board.mine_only = checked;
+        self.start_linear_board_refresh(cx);
+    }
+
+    fn start_linear_sign_in(&mut self, cx: &mut Context<Self>) {
+        if self.linear_signing_in {
+            return;
+        }
+        self.linear_signing_in = true;
+        cx.notify();
+        let epoch = self.linear_epoch.clone();
+        let expected = epoch.load(Ordering::SeqCst);
+        let task = cx.background_spawn(async move { linear::oauth::sign_in() });
+        cx.spawn(async move |this, cx| {
+            let outcome = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if epoch.load(Ordering::SeqCst) != expected {
+                    return;
+                }
+                this.linear_signing_in = false;
+                match outcome {
+                    Ok(credentials) => this.received_linear_sign_in(credentials, cx),
+                    Err(error) => {
+                        this.notify(error.message(), Severity::Danger, cx);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn received_linear_sign_in(&mut self, credentials: LinearCredentials, cx: &mut Context<Self>) {
+        let remove_count = self
+            .linear_associations
+            .count_other_workspaces(&credentials.workspace_id);
+        let current_workspace = self.linear_connection.as_ref().map(|connection| {
+            (
+                connection.workspace_id.clone(),
+                connection.workspace_name.clone(),
+            )
+        });
+        let switching = current_workspace
+            .as_ref()
+            .is_some_and(|(id, _)| id != &credentials.workspace_id);
+        if switching || remove_count > 0 {
+            self.linear_switch = Some(PendingLinearSwitch {
+                credentials,
+                remove_count,
+                current_workspace: current_workspace.map(|(_, name)| name),
+            });
+            self.linear_signing_in = false;
+            cx.notify();
+        } else {
+            self.finish_linear_sign_in(credentials, false, cx);
+        }
+    }
+
+    fn finish_linear_sign_in(
+        &mut self,
+        credentials: LinearCredentials,
+        clear_other_workspaces: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.linear_switch = None;
+        self.linear_signing_in = true;
+        cx.notify();
+        let target = credentials.clone();
+        let epoch = self.linear_epoch.clone();
+        let expected = epoch.load(Ordering::SeqCst);
+        let task_epoch = epoch.clone();
+        let store_lock = self.linear_store_lock.clone();
+        let task = cx.background_spawn(async move {
+            let _guard = store_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if task_epoch.load(Ordering::SeqCst) != expected {
+                return Err(LinearError::Cancelled);
+            }
+            linear::credentials::save(&target)
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.linear_signing_in = false;
+                if epoch.load(Ordering::SeqCst) != expected {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        if clear_other_workspaces {
+                            if let Err(error) = this
+                                .linear_associations
+                                .remove_all_except_workspace(&credentials.workspace_id)
+                            {
+                                log::warn!(
+                                    "Could not clear Linear project associations: {error:#}"
+                                );
+                            }
+                        }
+                        this.linear_epoch.fetch_add(1, Ordering::SeqCst);
+                        this.linear_connection = Some(credentials.clone());
+                        this.linear_metadata = LinearLoad::Idle;
+                        this.linear_metadata_generation =
+                            this.linear_metadata_generation.wrapping_add(1);
+                        this.linear_board = LinearBoardState::default();
+                        this.linear_board_generation = this.linear_board_generation.wrapping_add(1);
+                        this.linear_dialog_generation =
+                            this.linear_dialog_generation.wrapping_add(1);
+                        this.linear_dialog = None;
+                        this.linear_switch = None;
+                        this.notify(
+                            format!(
+                                "Signed in to Linear workspace {}.",
+                                credentials.workspace_name
+                            ),
+                            Severity::Success,
+                            cx,
+                        );
+                        this.enforce_linear_page_fallback(cx);
+                        if this.page == AppPage::Dashboard {
+                            this.start_linear_metadata_refresh(cx);
+                        } else if this.page == AppPage::Linear {
+                            this.start_linear_board_refresh(cx);
+                        }
+                        this.sync_menus(cx);
+                        cx.notify();
+                    }
+                    Err(error) => {
+                        this.notify(
+                            format!("Could not store Linear credentials: {}", error.message()),
+                            Severity::Danger,
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn confirm_linear_switch(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.linear_switch.take() else {
+            return;
+        };
+        self.finish_linear_sign_in(pending.credentials, true, cx);
+    }
+
+    fn cancel_linear_switch(&mut self, cx: &mut Context<Self>) {
+        if self.linear_switch.take().is_some() {
+            self.linear_signing_in = false;
+            cx.notify();
+        }
+    }
+
+    fn sign_out_linear(&mut self, cx: &mut Context<Self>) {
+        let Some(connection) = self.linear_connection.take() else {
+            return;
+        };
+        self.linear_epoch.fetch_add(1, Ordering::SeqCst);
+        self.linear_signing_in = false;
+        self.linear_metadata = LinearLoad::Idle;
+        self.linear_metadata_generation = self.linear_metadata_generation.wrapping_add(1);
+        self.linear_board = LinearBoardState::default();
+        self.linear_board_generation = self.linear_board_generation.wrapping_add(1);
+        self.linear_dialog_generation = self.linear_dialog_generation.wrapping_add(1);
+        self.linear_dialog = None;
+        self.linear_switch = None;
+        let delete_result = {
+            let _guard = self
+                .linear_store_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            linear::credentials::delete()
+        };
+        if let Err(error) = delete_result {
+            self.notify(
+                format!("Could not delete Linear credentials: {}", error.message()),
+                Severity::Danger,
+                cx,
+            );
+        }
+        let (token, hint) = if connection.refresh_token.trim().is_empty() {
+            (connection.access_token.clone(), "access_token")
+        } else {
+            (connection.refresh_token.clone(), "refresh_token")
+        };
+        let task = cx.background_spawn(async move {
+            let agent = linear::api::http_agent();
+            if let Err(error) = linear::oauth::revoke_token(&agent, &token, hint) {
+                log::warn!("Could not revoke Linear token: {}", error.message());
+            }
+        });
+        cx.spawn(async move |_this, _cx| {
+            let _ = task.await;
+        })
+        .detach();
+        self.notify(
+            "Signed out of Linear. Project associations are kept.",
+            Severity::Info,
+            cx,
+        );
+        self.enforce_linear_page_fallback(cx);
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn toggle_linear_association(
+        &mut self,
+        project_id: String,
+        name: String,
+        checked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if !checked {
+            self.remove_linear_association(project_id, cx);
+            return;
+        }
+        let Some(workspace_id) = self
+            .linear_connection
+            .as_ref()
+            .map(|connection| connection.workspace_id.clone())
+        else {
+            return;
+        };
+        let Some(project) = self.project_dir.clone() else {
+            return;
+        };
+        if let Err(error) = self.linear_associations.add(
+            &project,
+            LinearProjectAssociation {
+                workspace_id,
+                project_id,
+                name,
+            },
+        ) {
+            self.notify(
+                format!("Could not save Linear project associations: {error:#}"),
+                Severity::Danger,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn remove_linear_association(&mut self, project_id: String, cx: &mut Context<Self>) {
+        let Some(project) = self.project_dir.clone() else {
+            return;
+        };
+        if let Err(error) = self.linear_associations.remove(&project, &project_id) {
+            self.notify(
+                format!("Could not save Linear project associations: {error:#}"),
+                Severity::Danger,
+                cx,
+            );
+            cx.notify();
+            return;
+        }
+        if self.linear_board.project_filter.as_deref() == Some(project_id.as_str()) {
+            self.linear_board.project_filter = None;
+        }
+        self.enforce_linear_page_fallback(cx);
+        self.sync_menus(cx);
+        cx.notify();
+    }
+
+    fn open_linear_create_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(metadata) = self.linear_metadata_loaded().cloned() else {
+            if self.linear_connection.is_some() {
+                self.start_linear_metadata_refresh(cx);
+            }
+            self.notify(
+                "Wait for the Linear workspace data to load before creating an issue.",
+                Severity::Warning,
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        let associations = self.linear_associations_for_current();
+        if associations.is_empty() {
+            return;
+        }
+        let projects: Vec<(String, String)> = associations
+            .into_iter()
+            .map(|association| (association.project_id, association.name))
+            .collect();
+        let selected_project = if projects.len() == 1 {
+            Some(projects[0].0.clone())
+        } else {
+            None
+        };
+        let selected_team = selected_project.as_deref().and_then(|project_id| {
+            let project = metadata.project(project_id)?;
+            let teams: Vec<&LinearTeam> = project
+                .teams
+                .iter()
+                .filter_map(|team| metadata.team(&team.id))
+                .collect();
+            (teams.len() == 1).then(|| teams[0].id.clone())
+        });
+        let selected_state = selected_team
+            .as_deref()
+            .and_then(|team_id| metadata.team(team_id))
+            .and_then(|team| default_state(&team.states))
+            .map(|state| state.id);
+        let title_input = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .placeholder("Issue title")
+                .label("Title")
+        });
+        let description_input = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .placeholder("Description")
+                .label("Description")
+                .multi_line(4, 12)
+        });
+        let subscriptions = vec![
+            cx.subscribe(
+                &title_input,
+                |_this: &mut RepoticsApp,
+                 _: Entity<TextInput>,
+                 event: &InputEvent,
+                 cx: &mut Context<RepoticsApp>| {
+                    if *event == InputEvent::Changed {
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe(
+                &description_input,
+                |_this: &mut RepoticsApp,
+                 _: Entity<TextInput>,
+                 event: &InputEvent,
+                 cx: &mut Context<RepoticsApp>| {
+                    if *event == InputEvent::Changed {
+                        cx.notify();
+                    }
+                },
+            ),
+        ];
+        let initial = LinearFormSnapshot {
+            title: String::new(),
+            description: String::new(),
+            project: selected_project.clone(),
+            team: selected_team.clone(),
+            state: selected_state.clone(),
+            assignee: None,
+            priority: 0,
+        };
+        self.linear_dialog_generation = self.linear_dialog_generation.wrapping_add(1);
+        self.linear_dialog = Some(LinearIssueDialog {
+            mode: LinearDialogMode::Create { projects, metadata },
+            title_input,
+            description_input,
+            selected_project,
+            selected_team,
+            selected_state,
+            selected_assignee: None,
+            selected_priority: 0,
+            initial,
+            comments: Vec::new(),
+            comments_loading: false,
+            comments_error: None,
+            comments_generation: 0,
+            saving: false,
+            confirm_discard: false,
+            _subscriptions: subscriptions,
+        });
+        cx.notify();
+    }
+
+    fn open_linear_edit_dialog(
+        &mut self,
+        issue: LinearIssue,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let metadata = self.linear_metadata_loaded();
+        let team = issue
+            .team_id()
+            .and_then(|team_id| metadata.and_then(|metadata| metadata.team(team_id)));
+        let mut team_states = team
+            .map(|team| sorted_states(&team.states))
+            .unwrap_or_default();
+        if let Some(current) = issue.state()
+            && !team_states.iter().any(|state| state.id == current.id)
+        {
+            team_states.push(current.clone());
+            team_states = sorted_states(&team_states);
+        }
+        let mut team_members = team.map(active_members).unwrap_or_default();
+        if let Some(assignee) = issue.assignee.as_ref()
+            && !team_members.iter().any(|member| member.id == assignee.id)
+        {
+            team_members.push(assignee.clone());
+        }
+        let selected_state = issue.state().map(|state| state.id.clone());
+        let selected_assignee = issue.assignee.as_ref().map(|assignee| assignee.id.clone());
+        let selected_priority = issue.priority_value();
+        let title = issue.title.clone();
+        let description = issue.description_text().to_string();
+        let title_input = cx.new(|cx| {
+            let mut input = TextInput::new(window, cx)
+                .placeholder("Issue title")
+                .label("Title");
+            input.set_text(title, cx);
+            input
+        });
+        let description_input = cx.new(|cx| {
+            let mut input = TextInput::new(window, cx)
+                .placeholder("Description")
+                .label("Description")
+                .multi_line(4, 12);
+            input.set_text(description, cx);
+            input
+        });
+        let subscriptions = vec![
+            cx.subscribe(
+                &title_input,
+                |_this: &mut RepoticsApp,
+                 _: Entity<TextInput>,
+                 event: &InputEvent,
+                 cx: &mut Context<RepoticsApp>| {
+                    if *event == InputEvent::Changed {
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe(
+                &description_input,
+                |_this: &mut RepoticsApp,
+                 _: Entity<TextInput>,
+                 event: &InputEvent,
+                 cx: &mut Context<RepoticsApp>| {
+                    if *event == InputEvent::Changed {
+                        cx.notify();
+                    }
+                },
+            ),
+        ];
+        let initial = LinearFormSnapshot {
+            title: issue.title.clone(),
+            description: issue.description_text().to_string(),
+            project: None,
+            team: None,
+            state: selected_state.clone(),
+            assignee: selected_assignee.clone(),
+            priority: selected_priority,
+        };
+        let project_name = issue.project.as_ref().map(|project| project.name.clone());
+        let team_name = issue
+            .team
+            .as_ref()
+            .map(|team| team.name.clone())
+            .unwrap_or_default();
+        let issue_id = issue.id.clone();
+        self.linear_dialog_generation = self.linear_dialog_generation.wrapping_add(1);
+        let dialog_generation = self.linear_dialog_generation;
+        let comments_generation = 1;
+        self.linear_dialog = Some(LinearIssueDialog {
+            mode: LinearDialogMode::Edit {
+                issue,
+                project_name,
+                team_name,
+                team_states,
+                team_members,
+            },
+            title_input,
+            description_input,
+            selected_project: None,
+            selected_team: None,
+            selected_state,
+            selected_assignee,
+            selected_priority,
+            initial,
+            comments: Vec::new(),
+            comments_loading: true,
+            comments_error: None,
+            comments_generation,
+            saving: false,
+            confirm_discard: false,
+            _subscriptions: subscriptions,
+        });
+        self.start_linear_comments_load(&issue_id, dialog_generation, comments_generation, cx);
+        cx.notify();
+    }
+
+    fn start_linear_comments_load(
+        &mut self,
+        issue_id: &str,
+        dialog_generation: u64,
+        comments_generation: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(credentials) = self.linear_connection.clone() else {
+            return;
+        };
+        let issue_id = issue_id.to_string();
+        let epoch = self.linear_epoch.clone();
+        let task_epoch = epoch.clone();
+        let store_lock = self.linear_store_lock.clone();
+        let expected = epoch.load(Ordering::SeqCst);
+        let task = cx.background_spawn(async move {
+            let mut client =
+                LinearClient::new(credentials).with_epoch_guard(task_epoch, expected, store_lock);
+            let result = client.fetch_comments(&issue_id);
+            let credentials = client.credentials().clone();
+            (result, credentials)
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, credentials) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if epoch.load(Ordering::SeqCst) != expected
+                    || this.linear_dialog_generation != dialog_generation
+                {
+                    return;
+                }
+                this.apply_linear_credentials(credentials);
+                if let Err(LinearError::SessionExpired(message)) = &result {
+                    let message = message.clone();
+                    this.expire_linear_session(Some(message), cx);
+                    return;
+                }
+                let Some(dialog) = this.linear_dialog.as_mut() else {
+                    return;
+                };
+                if dialog.comments_generation != comments_generation {
+                    return;
+                }
+                dialog.comments_loading = false;
+                match result {
+                    Ok(comments) => {
+                        dialog.comments = comments;
+                        dialog.comments_error = None;
+                    }
+                    Err(LinearError::Cancelled) => return,
+                    Err(LinearError::Other(message)) => dialog.comments_error = Some(message),
+                    Err(LinearError::SessionExpired(_)) => return,
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn retry_linear_comments(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.linear_dialog.as_mut() else {
+            return;
+        };
+        let LinearDialogMode::Edit { issue, .. } = &dialog.mode else {
+            return;
+        };
+        if dialog.comments_loading {
+            return;
+        }
+        dialog.comments_loading = true;
+        dialog.comments_error = None;
+        dialog.comments_generation = dialog.comments_generation.wrapping_add(1);
+        let issue_id = issue.id.clone();
+        let comments_generation = dialog.comments_generation;
+        let dialog_generation = self.linear_dialog_generation;
+        self.start_linear_comments_load(&issue_id, dialog_generation, comments_generation, cx);
+        cx.notify();
+    }
+
+    fn linear_dialog_is_dirty(&self, cx: &mut Context<Self>) -> bool {
+        let Some(dialog) = self.linear_dialog.as_ref() else {
+            return false;
+        };
+        let snapshot = LinearFormSnapshot {
+            title: dialog.title_input.read(cx).text().to_string(),
+            description: dialog.description_input.read(cx).text().to_string(),
+            project: dialog.selected_project.clone(),
+            team: dialog.selected_team.clone(),
+            state: dialog.selected_state.clone(),
+            assignee: dialog.selected_assignee.clone(),
+            priority: dialog.selected_priority,
+        };
+        snapshot != dialog.initial
+    }
+
+    fn request_close_linear_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.linear_dialog.as_ref() else {
+            return;
+        };
+        if dialog.saving {
+            return;
+        }
+        if self.linear_dialog_is_dirty(cx) {
+            if let Some(dialog) = self.linear_dialog.as_mut() {
+                dialog.confirm_discard = true;
+            }
+            cx.notify();
+            return;
+        }
+        self.discard_linear_dialog(cx);
+    }
+
+    fn discard_linear_dialog(&mut self, cx: &mut Context<Self>) {
+        self.linear_dialog = None;
+        self.linear_dialog_generation = self.linear_dialog_generation.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn keep_editing_linear_dialog(&mut self, cx: &mut Context<Self>) {
+        if let Some(dialog) = self.linear_dialog.as_mut() {
+            dialog.confirm_discard = false;
+        }
+        cx.notify();
+    }
+
+    fn save_linear_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.linear_dialog.as_ref() else {
+            return;
+        };
+        if dialog.saving {
+            return;
+        }
+        let title = dialog.title_input.read(cx).text().trim().to_string();
+        if title.is_empty() {
+            self.notify("Give the issue a title.", Severity::Warning, cx);
+            cx.notify();
+            return;
+        }
+        let description_text = dialog.description_input.read(cx).text().to_string();
+        let description = if description_text.trim().is_empty() {
+            None
+        } else {
+            Some(description_text)
+        };
+        let Some(state_id) = dialog.selected_state.clone() else {
+            self.notify(
+                "Choose a workflow state for the issue.",
+                Severity::Warning,
+                cx,
+            );
+            cx.notify();
+            return;
+        };
+        let assignee_id = dialog.selected_assignee.clone();
+        let priority = dialog.selected_priority;
+        let mutation = match &dialog.mode {
+            LinearDialogMode::Edit { issue, .. } => LinearMutation::Update {
+                issue_id: issue.id.clone(),
+                input: IssueUpdateInput {
+                    title,
+                    description,
+                    state_id,
+                    assignee_id,
+                    priority,
+                },
+            },
+            LinearDialogMode::Create { projects, .. } => {
+                let Some(project_id) = dialog.selected_project.clone() else {
+                    self.notify(
+                        "Choose a Linear project for the issue.",
+                        Severity::Warning,
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                };
+                if !projects.iter().any(|(id, _)| id == &project_id) {
+                    self.notify(
+                        "The chosen Linear project is no longer associated with this project.",
+                        Severity::Warning,
+                        cx,
+                    );
+                    cx.notify();
+                    return;
+                }
+                let Some(team_id) = dialog.selected_team.clone() else {
+                    self.notify("Choose a team for the issue.", Severity::Warning, cx);
+                    cx.notify();
+                    return;
+                };
+                LinearMutation::Create {
+                    input: IssueCreateInput {
+                        title,
+                        description,
+                        project_id,
+                        team_id,
+                        state_id,
+                        assignee_id,
+                        priority,
+                    },
+                }
+            }
+        };
+        let Some(credentials) = self.linear_connection.clone() else {
+            return;
+        };
+        let dialog_generation = self.linear_dialog_generation;
+        if let Some(dialog) = self.linear_dialog.as_mut() {
+            dialog.saving = true;
+        }
+        cx.notify();
+        let epoch = self.linear_epoch.clone();
+        let task_epoch = epoch.clone();
+        let store_lock = self.linear_store_lock.clone();
+        let expected = epoch.load(Ordering::SeqCst);
+        let task = cx.background_spawn(async move {
+            let mut client =
+                LinearClient::new(credentials).with_epoch_guard(task_epoch, expected, store_lock);
+            let result = match mutation {
+                LinearMutation::Create { input } => client.create_issue(input),
+                LinearMutation::Update { issue_id, input } => client.update_issue(&issue_id, input),
+            };
+            let credentials = client.credentials().clone();
+            (result, credentials)
+        });
+        cx.spawn(async move |this, cx| {
+            let (result, credentials) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if epoch.load(Ordering::SeqCst) != expected
+                    || this.linear_dialog_generation != dialog_generation
+                {
+                    return;
+                }
+                this.apply_linear_credentials(credentials);
+                if let Err(LinearError::SessionExpired(message)) = &result {
+                    let message = message.clone();
+                    this.expire_linear_session(Some(message), cx);
+                    return;
+                }
+                match result {
+                    Ok(_) => {
+                        this.linear_dialog = None;
+                        this.linear_dialog_generation =
+                            this.linear_dialog_generation.wrapping_add(1);
+                        if this.page == AppPage::Linear {
+                            this.start_linear_board_refresh(cx);
+                        }
+                        cx.notify();
+                    }
+                    Err(LinearError::Cancelled) => return,
+                    Err(error) => {
+                        if let Some(dialog) = this.linear_dialog.as_mut() {
+                            dialog.saving = false;
+                        }
+                        this.notify(
+                            format!("Could not save the issue: {}", error.message()),
+                            Severity::Danger,
+                            cx,
+                        );
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+}
+
+struct LinearCardDrag;
+
+struct LinearDragGhost;
+
+impl Render for LinearDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().size(px(0.0))
+    }
+}
+
+impl RepoticsApp {
+    fn linear_project_summary_list(&self, names: &[String], cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let sm = cx.theme().text_size(TextSize::Sm);
+        let row_height = 26.0;
+        let height = names.len().clamp(1, 6) as f32 * row_height + 6.0;
+        let rows: Vec<AnyElement> = names
+            .iter()
+            .map(|name| {
+                div()
+                    .h(px(row_height))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_size(sm)
+                            .text_color(colors.fg)
+                            .child(name.clone()),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        ScrollArea::new("linear-card-project-list")
+            .vertical()
+            .w_full()
+            .h(px(height))
+            .child(div().flex().flex_col().children(rows))
+            .into_any_element()
+    }
+
+    fn dashboard_linear_section(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let sm = cx.theme().text_size(TextSize::Sm);
+        let xs = cx.theme().text_size(TextSize::Xs);
+        let md = cx.theme().text_size(TextSize::Md);
+        let card_radius = cx.theme().radius(Radius::Lg);
+        let Some(project) = self.project_dir.as_deref() else {
+            return div().into_any_element();
+        };
+        let stored_associations: Vec<LinearProjectAssociation> =
+            self.linear_associations.associations(project).to_vec();
+        let current_associations = self.linear_associations_for_current();
+        let last_fetched = self
+            .linear_associations
+            .last_issues_fetched_at(project)
+            .map(|timestamp| {
+                linear::format_relative_time(linear::credentials::unix_now(), timestamp)
+            })
+            .unwrap_or_else(|| "Never fetched".to_string());
+        let heading = || {
+            div()
+                .text_size(md)
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(colors.fg)
+                .child("Linear")
+        };
+
+        if let Some(connection) = self.linear_connection.as_ref() {
+            let mut header = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .child(heading());
+            if !current_associations.is_empty() {
+                header = header.child(
+                    Button::new("linear-card-configure", "Configure")
+                        .size(ControlSize::Sm)
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.open_linear_configuration_dialog(cx);
+                        })),
+                );
+            }
+            let mut card = div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .rounded(card_radius)
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.surface)
+                .child(header)
+                .child(
+                    div()
+                        .text_size(sm)
+                        .text_color(colors.fg_muted)
+                        .child(format!(
+                            "Signed in to {} as {}",
+                            connection.workspace_name, connection.viewer_name
+                        )),
+                );
+            if current_associations.is_empty() {
+                card = card
+                    .child(
+                        div()
+                            .text_size(sm)
+                            .text_color(colors.fg_muted)
+                            .child(
+                                "No Linear projects are associated with this Project yet. Set up the integration to show the Linear tab.",
+                            ),
+                    )
+                    .child(
+                        Button::new("linear-card-setup", "Set up Linear integration")
+                            .variant(ButtonVariant::Primary)
+                            .size(ControlSize::Sm)
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.open_linear_configuration_dialog(cx);
+                            })),
+                    );
+            } else {
+                let names: Vec<String> = current_associations
+                    .iter()
+                    .map(|association| association.name.clone())
+                    .collect();
+                card = card
+                    .child(
+                        div()
+                            .text_size(xs)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors.fg_subtle)
+                            .child(format!("Associated Linear projects ({})", names.len())),
+                    )
+                    .child(self.linear_project_summary_list(&names, cx))
+                    .child(
+                        div()
+                            .text_size(sm)
+                            .text_color(colors.fg_muted)
+                            .child(format!("Issues last fetched: {last_fetched}")),
+                    );
+            }
+            let notice = match &self.linear_metadata {
+                LinearLoad::Loading => Some("Refreshing Linear projects…".to_string()),
+                LinearLoad::Failed(error) => {
+                    Some(format!("Could not refresh Linear projects: {error}"))
+                }
+                _ => None,
+            };
+            if let Some(notice) = notice {
+                card = card.child(
+                    div()
+                        .text_size(xs)
+                        .text_color(colors.fg_subtle)
+                        .child(notice),
+                );
+            }
+            return card.into_any_element();
+        }
+
+        let card = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .rounded(card_radius)
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.surface)
+            .child(heading())
+            .child(
+                div()
+                    .text_size(sm)
+                    .text_color(colors.fg_muted)
+                    .child("Not signed in to Linear."),
+            );
+        if stored_associations.is_empty() {
+            card.child(
+                div()
+                    .text_size(sm)
+                    .text_color(colors.fg_muted)
+                    .child(
+                        "Connect a Linear workspace to associate Linear projects with this Project and manage issues from Repotics.",
+                    ),
+            )
+            .child(
+                Button::new("linear-card-setup", "Set up Linear integration")
+                    .variant(ButtonVariant::Primary)
+                    .size(ControlSize::Sm)
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.open_linear_configuration_dialog(cx);
+                    })),
+            )
+            .into_any_element()
+        } else {
+            let names: Vec<String> = stored_associations
+                .iter()
+                .map(|association| association.name.clone())
+                .collect();
+            card.child(
+                div()
+                    .text_size(xs)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.fg_subtle)
+                    .child(format!("Associated Linear projects ({})", names.len())),
+            )
+            .child(self.linear_project_summary_list(&names, cx))
+            .child(
+                div()
+                    .text_size(sm)
+                    .text_color(colors.fg_muted)
+                    .child(format!("Issues last fetched: {last_fetched}")),
+            )
+            .child(
+                Button::new("linear-card-reconnect", "Sign in to reconnect")
+                    .variant(ButtonVariant::Primary)
+                    .size(ControlSize::Sm)
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.open_linear_configuration_dialog(cx);
+                    })),
+            )
+            .into_any_element()
+        }
+    }
+
+    fn linear_page(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(connection) = self.linear_connection.as_ref() else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let sm = theme.text_size(TextSize::Sm);
+        let md = theme.text_size(TextSize::Md);
+        let associations = self.linear_associations_for_current();
+        let metadata = self.linear_metadata_loaded();
+        let active_associations: Vec<&LinearProjectAssociation> = associations
+            .iter()
+            .filter(|association| match metadata {
+                Some(metadata) => metadata
+                    .project(&association.project_id)
+                    .is_some_and(|project| project.archived_at.is_none()),
+                None => true,
+            })
+            .collect();
+        let mut project_choices: Vec<Choice> = vec![Choice::new("", "All associated projects")];
+        project_choices.extend(active_associations.iter().map(|association| {
+            Choice::new(association.project_id.clone(), association.name.clone())
+        }));
+        let selected_project = self.linear_board.project_filter.clone().unwrap_or_default();
+        let project_filter = Select::new("linear-board-project-filter", project_choices)
+            .selected(selected_project)
+            .placeholder("All associated projects")
+            .label("Linear project")
+            .size(ControlSize::Sm)
+            .on_change(cx.listener(|this, value: &SharedString, _window, cx| {
+                this.set_linear_board_project_filter(value.to_string(), cx);
+            }));
+        let mine_filter = Checkbox::new("linear-board-mine-filter", self.linear_board.mine_only)
+            .label("Assigned to me")
+            .on_change(cx.processor(|this, checked: bool, _window, cx| {
+                this.set_linear_board_mine_only(checked, cx);
+            }));
+        let toolbar = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .flex_wrap()
+            .child(div().w(px(260.0)).max_w_full().child(project_filter))
+            .child(mine_filter)
+            .child(
+                Button::new("linear-board-refresh", "Refresh")
+                    .size(ControlSize::Sm)
+                    .disabled(self.linear_board.loading)
+                    .on_click(cx.listener(|this, _, _window, cx| {
+                        this.start_linear_board_refresh(cx);
+                    })),
+            )
+            .child(
+                Button::new("linear-issue-create", "New issue")
+                    .variant(ButtonVariant::Primary)
+                    .size(ControlSize::Sm)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_linear_create_dialog(window, cx);
+                    })),
+            );
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_4()
+            .px_6()
+            .py_3()
+            .border_b_1()
+            .border_color(colors.border)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .text_size(md)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(colors.fg)
+                            .child(format!("Linear · {}", connection.workspace_name)),
+                    )
+                    .child(
+                        div()
+                            .text_size(sm)
+                            .text_color(colors.fg_muted)
+                            .child("Issues in associated Linear projects"),
+                    ),
+            )
+            .child(toolbar);
+        let body = if self.linear_board.loading && self.linear_board.columns.is_empty() {
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .text_size(sm)
+                .text_color(colors.fg_muted)
+                .child("Loading issues…")
+                .into_any_element()
+        } else if let Some(error) = self.linear_board.error.as_ref()
+            && self.linear_board.columns.is_empty()
+        {
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .p_8()
+                .child(
+                    ErrorView::new(
+                        "linear-board-error",
+                        IconName::TriangleAlert,
+                        "Could not load Linear issues",
+                    )
+                    .detail(error.clone())
+                    .action(
+                        Button::new("linear-board-retry", "Retry")
+                            .variant(ButtonVariant::Primary)
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.start_linear_board_refresh(cx);
+                            })),
+                    ),
+                )
+                .into_any_element()
+        } else if self.linear_board.columns.is_empty() {
+            div()
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .items_center()
+                .justify_center()
+                .p_8()
+                .child(
+                    EmptyState::new("linear-board-empty", IconName::Inbox, "No issues to show")
+                        .body("No issues were found for the selected Linear projects."),
+                )
+                .into_any_element()
+        } else {
+            let columns: Vec<AnyElement> = self
+                .linear_board
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(index, column)| self.linear_column_element(index, column, cx))
+                .collect();
+            div()
+                .id("linear-board-scroll")
+                .flex()
+                .flex_1()
+                .min_h_0()
+                .overflow_x_scroll()
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_start()
+                        .gap_3()
+                        .h_full()
+                        .p_4()
+                        .children(columns),
+                )
+                .into_any_element()
+        };
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(body)
+            .into_any_element()
+    }
+
+    fn linear_column_element(
+        &self,
+        index: usize,
+        column: &LinearColumnState,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let sm = cx.theme().text_size(TextSize::Sm);
+        let xs = cx.theme().text_size(TextSize::Xs);
+        let column_radius = cx.theme().radius(Radius::Md);
+        let cards: Vec<AnyElement> = column
+            .issues
+            .iter()
+            .map(|issue| self.linear_issue_card(issue.clone(), cx))
+            .collect();
+        let key = column.key.clone();
+        let load_more = if column.loading_more {
+            div()
+                .text_size(xs)
+                .text_color(colors.fg_muted)
+                .child("Loading more…")
+                .into_any_element()
+        } else if column.has_more {
+            Button::new(("linear-load-more", index), "Load more")
+                .size(ControlSize::Sm)
+                .on_click(cx.listener(move |this, _, _window, cx| {
+                    this.start_linear_load_more(key.clone(), cx);
+                }))
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+        let mut list = div().flex().flex_col().gap_2().p_3().children(cards);
+        if column.issues.is_empty() && !column.loading_more {
+            list = list.child(
+                div()
+                    .text_size(xs)
+                    .text_color(colors.fg_subtle)
+                    .child("No issues"),
+            );
+        }
+        if let Some(error) = &column.error {
+            list = list.child(
+                div()
+                    .text_size(xs)
+                    .text_color(colors.danger)
+                    .child(error.clone()),
+            );
+        }
+        list = list.child(load_more);
+        div()
+            .flex_none()
+            .w(px(284.0))
+            .h_full()
+            .max_h_full()
+            .flex()
+            .flex_col()
+            .rounded(column_radius)
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.surface)
+            .child(
+                div()
+                    .flex_none()
+                    .px_3()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .text_size(sm)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(colors.fg)
+                    .child(column.label.clone()),
+            )
+            .child(
+                ScrollArea::new(("linear-column-scroll", index))
+                    .vertical()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list),
+            )
+            .into_any_element()
+    }
+
+    fn linear_issue_card(&self, issue: LinearIssue, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let sm = theme.text_size(TextSize::Sm);
+        let xs = theme.text_size(TextSize::Xs);
+        let priority = issue.priority_value();
+        let issue_for_click = issue.clone();
+        let view = cx.weak_entity();
+        let mut card = div()
+            .id(format!("linear-issue-card-{}", issue.id))
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_3()
+            .rounded(theme.radius(Radius::Md))
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.bg)
+            .cursor_pointer()
+            .hover(|style| style.border_color(colors.fg_subtle))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_linear_edit_dialog(issue_for_click.clone(), window, cx);
+            }))
+            .on_drag(LinearCardDrag, move |_: &LinearCardDrag, _, _, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.notify(
+                        "Dragging is not supported on the Linear board. Open the issue to change its state.",
+                        Severity::Warning,
+                        cx,
+                    );
+                    cx.notify();
+                });
+                cx.new(|_| LinearDragGhost)
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(xs)
+                            .text_color(colors.fg_muted)
+                            .child(issue.identifier.clone()),
+                    )
+                    .when(priority != 0, |row| {
+                        let tone = match priority {
+                            1 => Tone::Danger,
+                            2 => Tone::Warning,
+                            3 => Tone::Info,
+                            _ => Tone::Neutral,
+                        };
+                        row.child(
+                            Badge::new(linear::priority_label(priority).to_string()).tone(tone),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_size(sm)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.fg)
+                    .child(issue.title.clone()),
+            );
+        if let Some(assignee) = issue.assignee.as_ref() {
+            card = card.child(
+                div()
+                    .text_size(xs)
+                    .text_color(colors.fg_muted)
+                    .child(assignee.label()),
+            );
+        }
+        card.into_any_element()
+    }
+
+    fn linear_switch_dialog_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(pending) = self.linear_switch.as_ref() else {
+            return div().into_any_element();
+        };
+        let count = pending.remove_count;
+        let associations = if count == 1 {
+            "association"
+        } else {
+            "associations"
+        };
+        let message = match (&pending.current_workspace, count) {
+            (Some(current), 0) => format!(
+                "Signing in to {} will replace the current Linear connection to {current}.",
+                pending.credentials.workspace_name
+            ),
+            (Some(current), count) => format!(
+                "Signing in to {} will replace the current Linear connection to {current} and remove {count} Linear project {associations}.",
+                pending.credentials.workspace_name
+            ),
+            (None, count) => format!(
+                "Signing in to {} will remove {count} Linear project {associations} that belong to another Linear workspace.",
+                pending.credentials.workspace_name
+            ),
+        };
+        let view = cx.weak_entity();
+        let close_view = view.clone();
+        Dialog::new(
+            (
+                "linear-switch-dialog",
+                self.linear_epoch.load(Ordering::SeqCst),
+            ),
+            "Switch Linear workspace?",
+            move |_window, cx| {
+                let _ = close_view.update(cx, |this, cx| this.cancel_linear_switch(cx));
+            },
+        )
+        .child(
+            div()
+                .text_size(cx.theme().text_size(TextSize::Sm))
+                .text_color(cx.theme().colors.fg_muted)
+                .child(message),
+        )
+        .action(move |_close| {
+            let cancel_view = view.clone();
+            let confirm_view = view.clone();
+            div()
+                .flex()
+                .gap_2()
+                .child(Button::new("linear-switch-cancel", "Cancel").on_click(
+                    move |_, _window, cx| {
+                        let _ = cancel_view.update(cx, |this, cx| {
+                            this.cancel_linear_switch(cx);
+                        });
+                    },
+                ))
+                .child(
+                    Button::new("linear-switch-confirm", "Switch workspace")
+                        .variant(ButtonVariant::Primary)
+                        .on_click(move |_, _window, cx| {
+                            let _ = confirm_view.update(cx, |this, cx| {
+                                this.confirm_linear_switch(cx);
+                            });
+                        }),
+                )
+                .into_any_element()
+        })
+        .into_any_element()
+    }
+
+    fn linear_configuration_dialog_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let colors = cx.theme().colors.clone();
+        let sm = cx.theme().text_size(TextSize::Sm);
+        let xs = cx.theme().text_size(TextSize::Xs);
+        let title = if self.has_linear_tab() {
+            "Configure Linear integration"
+        } else {
+            "Set up Linear integration"
+        };
+        let view = cx.weak_entity();
+        let close_view = view.clone();
+        let dialog = Dialog::new("linear-configuration-dialog", title, move |_window, cx| {
+            let _ = close_view.update(cx, |this, cx| {
+                this.close_linear_configuration_dialog(cx);
+            });
+        });
+        let mut body = div().flex().flex_col().gap_4();
+
+        if let Some(connection) = self.linear_connection.as_ref() {
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(sm)
+                                    .text_color(colors.fg)
+                                    .child(format!("Signed in to {}", connection.workspace_name)),
+                            )
+                            .child(
+                                div()
+                                    .text_size(xs)
+                                    .text_color(colors.fg_muted)
+                                    .child(format!("Signed in as {}", connection.viewer_name)),
+                            ),
+                    )
+                    .child(
+                        Button::new("linear-config-sign-out", "Sign out")
+                            .size(ControlSize::Sm)
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.sign_out_linear(cx);
+                            })),
+                    ),
+            );
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(xs)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(colors.fg_subtle)
+                            .child("Linear projects"),
+                    )
+                    .child(
+                        Button::new("linear-config-refresh", "Refresh")
+                            .size(ControlSize::Sm)
+                            .disabled(matches!(self.linear_metadata, LinearLoad::Loading))
+                            .on_click(cx.listener(|this, _, _window, cx| {
+                                this.start_linear_metadata_refresh(cx);
+                            })),
+                    ),
+            );
+            match &self.linear_metadata {
+                LinearLoad::Idle | LinearLoad::Loading => {
+                    body = body.child(
+                        div()
+                            .text_size(sm)
+                            .text_color(colors.fg_muted)
+                            .child("Loading Linear projects…"),
+                    );
+                }
+                LinearLoad::Failed(error) => {
+                    body = body.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(sm)
+                                    .text_color(colors.danger)
+                                    .child(format!("Could not load Linear projects: {error}")),
+                            )
+                            .child(
+                                Button::new("linear-config-retry", "Retry")
+                                    .size(ControlSize::Sm)
+                                    .on_click(cx.listener(|this, _, _window, cx| {
+                                        this.start_linear_metadata_refresh(cx);
+                                    })),
+                            ),
+                    );
+                }
+                LinearLoad::Loaded(metadata) => {
+                    let associations = self.linear_associations_for_current();
+                    let mut projects: Vec<&LinearProject> = metadata
+                        .projects
+                        .iter()
+                        .filter(|project| project.archived_at.is_none())
+                        .collect();
+                    projects.sort_by(|left, right| {
+                        left.name
+                            .to_ascii_lowercase()
+                            .cmp(&right.name.to_ascii_lowercase())
+                    });
+                    if projects.is_empty() {
+                        body = body.child(
+                            div()
+                                .text_size(sm)
+                                .text_color(colors.fg_muted)
+                                .child("No active Linear projects in this workspace."),
+                        );
+                    } else {
+                        let rows: Vec<AnyElement> = projects
+                            .iter()
+                            .map(|project| {
+                                let checked = associations
+                                    .iter()
+                                    .any(|association| association.project_id == project.id);
+                                let project_id = project.id.clone();
+                                let project_name = project.name.clone();
+                                Checkbox::new(format!("linear-project-{}", project.id), checked)
+                                    .label(project.name.clone())
+                                    .on_change(cx.processor(
+                                        move |this, checked: bool, _window, cx| {
+                                            this.toggle_linear_association(
+                                                project_id.clone(),
+                                                project_name.clone(),
+                                                checked,
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                                    .into_any_element()
+                            })
+                            .collect();
+                        let picker_height = projects.len().clamp(1, 10) as f32 * 32.0 + 8.0;
+                        body = body.child(
+                            ScrollArea::new("linear-config-project-list")
+                                .vertical()
+                                .w_full()
+                                .h(px(picker_height))
+                                .child(div().flex().flex_col().gap_1().children(rows)),
+                        );
+                    }
+                    let stale: Vec<&LinearProjectAssociation> = associations
+                        .iter()
+                        .filter(|association| {
+                            metadata.projects.iter().all(|project| {
+                                project.id != association.project_id
+                                    || project.archived_at.is_some()
+                            })
+                        })
+                        .collect();
+                    if !stale.is_empty() {
+                        let row_count = stale.len();
+                        let rows: Vec<AnyElement> = stale
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, association)| {
+                                let project_id = association.project_id.clone();
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_size(sm)
+                                                    .text_color(colors.fg)
+                                                    .child(association.name.clone()),
+                                            )
+                                            .child(Badge::new("Unavailable").tone(Tone::Neutral)),
+                                    )
+                                    .child(
+                                        Button::new(
+                                            ("linear-config-remove-unavailable", index),
+                                            "Remove",
+                                        )
+                                        .size(ControlSize::Sm)
+                                        .on_click(
+                                            cx.listener(move |this, _, _window, cx| {
+                                                this.remove_linear_association(
+                                                    project_id.clone(),
+                                                    cx,
+                                                );
+                                            }),
+                                        ),
+                                    )
+                                    .into_any_element()
+                            })
+                            .collect();
+                        let list_height = row_count.clamp(1, 6) as f32 * 32.0 + 8.0;
+                        body = body.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_size(xs)
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(colors.fg_subtle)
+                                        .child("Unavailable projects"),
+                                )
+                                .child(
+                                    ScrollArea::new("linear-config-unavailable-list")
+                                        .vertical()
+                                        .w_full()
+                                        .h(px(list_height))
+                                        .child(div().flex().flex_col().gap_1().children(rows)),
+                                ),
+                        );
+                    }
+                }
+            }
+        } else {
+            body = body.child(
+                div()
+                    .text_size(sm)
+                    .text_color(colors.fg_muted)
+                    .child(
+                        "Sign in to a Linear workspace to associate Linear projects with this Project and open the Linear tab.",
+                    ),
+            );
+            body = body.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(xs)
+                            .text_color(colors.fg_subtle)
+                            .child("Not signed in to Linear."),
+                    )
+                    .child(
+                        Button::new(
+                            "linear-config-sign-in",
+                            if self.linear_signing_in {
+                                "Waiting for browser…"
+                            } else {
+                                "Sign in to Linear"
+                            },
+                        )
+                        .variant(ButtonVariant::Primary)
+                        .size(ControlSize::Sm)
+                        .loading(self.linear_signing_in)
+                        .disabled(self.linear_signing_in)
+                        .on_click(cx.listener(|this, _, _window, cx| {
+                            this.start_linear_sign_in(cx);
+                        })),
+                    ),
+            );
+            let stored: Vec<LinearProjectAssociation> = self
+                .project_dir
+                .as_deref()
+                .map(|project| self.linear_associations.associations(project).to_vec())
+                .unwrap_or_default();
+            if !stored.is_empty() {
+                let row_count = stored.len();
+                let rows: Vec<AnyElement> = stored
+                    .iter()
+                    .enumerate()
+                    .map(|(index, association)| {
+                        let project_id = association.project_id.clone();
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(sm)
+                                            .text_color(colors.fg)
+                                            .child(association.name.clone()),
+                                    )
+                                    .child(Badge::new("Unavailable").tone(Tone::Neutral)),
+                            )
+                            .child(
+                                Button::new(("linear-config-remove-signed-out", index), "Remove")
+                                    .size(ControlSize::Sm)
+                                    .on_click(cx.listener(move |this, _, _window, cx| {
+                                        this.remove_linear_association(project_id.clone(), cx);
+                                    })),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+                let list_height = row_count.clamp(1, 6) as f32 * 32.0 + 8.0;
+                body = body.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(xs)
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.fg_subtle)
+                                .child("Unavailable projects"),
+                        )
+                        .child(
+                            ScrollArea::new("linear-config-unavailable-list")
+                                .vertical()
+                                .w_full()
+                                .h(px(list_height))
+                                .child(div().flex().flex_col().gap_1().children(rows)),
+                        ),
+                );
+            }
+        }
+
+        dialog
+            .child(body)
+            .action(|close| {
+                Button::new("linear-config-close", "Close")
+                    .variant(ButtonVariant::Primary)
+                    .on_click(move |_, window, cx| close(window, cx))
+            })
+            .into_any_element()
+    }
+
+    fn linear_issue_dialog_overlay(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(dialog) = self.linear_dialog.as_ref() else {
+            return div().into_any_element();
+        };
+        let colors = cx.theme().colors.clone();
+        let sm = cx.theme().text_size(TextSize::Sm);
+        let view = cx.weak_entity();
+        if dialog.confirm_discard {
+            let keep_view = view.clone();
+            let close_keep_view = keep_view.clone();
+            let discard_view = view.clone();
+            return Dialog::new(
+                ("linear-issue-discard", self.linear_dialog_generation),
+                "Discard changes?",
+                move |_window, cx| {
+                    let _ =
+                        close_keep_view.update(cx, |this, cx| this.keep_editing_linear_dialog(cx));
+                },
+            )
+            .child(
+                div()
+                    .text_size(sm)
+                    .text_color(colors.fg_muted)
+                    .child("Your edits to this issue have not been saved."),
+            )
+            .action(move |_close| {
+                let keep_view = keep_view.clone();
+                let discard_view = discard_view.clone();
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(Button::new("linear-keep-editing", "Keep editing").on_click(
+                        move |_, _window, cx| {
+                            let _ = keep_view.update(cx, |this, cx| {
+                                this.keep_editing_linear_dialog(cx);
+                            });
+                        },
+                    ))
+                    .child(
+                        Button::new("linear-discard-changes", "Discard")
+                            .variant(ButtonVariant::Danger)
+                            .on_click(move |_, _window, cx| {
+                                let _ = discard_view.update(cx, |this, cx| {
+                                    this.discard_linear_dialog(cx);
+                                });
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .into_any_element();
+        }
+        let (title, detail, submit_label) = match &dialog.mode {
+            LinearDialogMode::Edit {
+                issue,
+                project_name,
+                team_name,
+                ..
+            } => {
+                let mut detail = Vec::new();
+                if let Some(project) = project_name {
+                    detail.push(project.clone());
+                }
+                if !team_name.trim().is_empty() {
+                    detail.push(team_name.clone());
+                }
+                (
+                    issue.identifier.clone(),
+                    if detail.is_empty() {
+                        "Edit issue".to_string()
+                    } else {
+                        detail.join(" · ")
+                    },
+                    "Save",
+                )
+            }
+            LinearDialogMode::Create { .. } => (
+                "New issue".to_string(),
+                "Create in an associated Linear project".to_string(),
+                "Create",
+            ),
+        };
+        let title_text = dialog.title_input.read(cx).text().to_string();
+        let can_submit = !dialog.saving
+            && !title_text.trim().is_empty()
+            && dialog.selected_state.is_some()
+            && match &dialog.mode {
+                LinearDialogMode::Edit { .. } => true,
+                LinearDialogMode::Create { .. } => {
+                    dialog.selected_project.is_some() && dialog.selected_team.is_some()
+                }
+            };
+        let saving = dialog.saving;
+        let form = self.linear_issue_form_body(dialog, cx);
+        let close_view = view.clone();
+        let action_view = view.clone();
+        Dialog::new(
+            ("linear-issue-dialog", self.linear_dialog_generation),
+            title,
+            move |_window, cx| {
+                let _ = close_view.update(cx, |this, cx| this.request_close_linear_dialog(cx));
+            },
+        )
+        .detail(detail)
+        .child(form)
+        .action(move |_close| {
+            let cancel_view = action_view.clone();
+            let submit_view = action_view.clone();
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    Button::new("linear-issue-cancel", "Cancel")
+                        .disabled(saving)
+                        .on_click(move |_, _window, cx| {
+                            let _ = cancel_view.update(cx, |this, cx| {
+                                this.request_close_linear_dialog(cx);
+                            });
+                        }),
+                )
+                .child(
+                    Button::new("linear-issue-submit", submit_label)
+                        .variant(ButtonVariant::Primary)
+                        .disabled(!can_submit)
+                        .loading(saving)
+                        .on_click(move |_, _window, cx| {
+                            let _ = submit_view.update(cx, |this, cx| {
+                                this.save_linear_dialog(cx);
+                            });
+                        }),
+                )
+                .into_any_element()
+        })
+        .into_any_element()
+    }
+
+    fn linear_issue_form_body(
+        &self,
+        dialog: &LinearIssueDialog,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let colors = theme.colors.clone();
+        let sm = theme.text_size(TextSize::Sm);
+        let xs = theme.text_size(TextSize::Xs);
+        let mut body = div().flex().flex_col().gap_4();
+        let title = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(xs)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.fg_subtle)
+                    .child("Title"),
+            )
+            .child(Input::new(&dialog.title_input));
+        let description = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(xs)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.fg_subtle)
+                    .child("Description"),
+            )
+            .child(Input::new(&dialog.description_input));
+        body = body.child(title).child(description);
+
+        let mut fields = div().flex().flex_wrap().gap_3();
+        match &dialog.mode {
+            LinearDialogMode::Edit {
+                team_states,
+                team_members,
+                ..
+            } => {
+                let state_choices: Vec<Choice> = team_states
+                    .iter()
+                    .map(|state| Choice::new(state.id.clone(), state.name.clone()))
+                    .collect();
+                let mut state_select = Select::new("linear-issue-state", state_choices)
+                    .label("State")
+                    .size(ControlSize::Sm);
+                if let Some(selected) = dialog.selected_state.clone() {
+                    state_select = state_select.selected(selected);
+                }
+                state_select = state_select.on_change(cx.listener(
+                    |this, value: &SharedString, _window, cx| {
+                        if let Some(dialog) = this.linear_dialog.as_mut() {
+                            dialog.selected_state = if value.is_empty() {
+                                None
+                            } else {
+                                Some(value.to_string())
+                            };
+                        }
+                        cx.notify();
+                    },
+                ));
+                fields = fields.child(
+                    div()
+                        .w(px(170.0))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(xs)
+                                .text_color(colors.fg_subtle)
+                                .child("State"),
+                        )
+                        .child(state_select),
+                );
+                let mut assignee_choices = vec![Choice::new("", "Unassigned")];
+                assignee_choices.extend(
+                    team_members
+                        .iter()
+                        .map(|member| Choice::new(member.id.clone(), member.label())),
+                );
+                let assignee_select = Select::new("linear-issue-assignee", assignee_choices)
+                    .label("Assignee")
+                    .size(ControlSize::Sm)
+                    .selected(dialog.selected_assignee.clone().unwrap_or_default())
+                    .on_change(cx.listener(|this, value: &SharedString, _window, cx| {
+                        if let Some(dialog) = this.linear_dialog.as_mut() {
+                            dialog.selected_assignee = if value.is_empty() {
+                                None
+                            } else {
+                                Some(value.to_string())
+                            };
+                        }
+                        cx.notify();
+                    }));
+                fields = fields.child(
+                    div()
+                        .w(px(190.0))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(xs)
+                                .text_color(colors.fg_subtle)
+                                .child("Assignee"),
+                        )
+                        .child(assignee_select),
+                );
+            }
+            LinearDialogMode::Create { projects, metadata } => {
+                let project_choices: Vec<Choice> = projects
+                    .iter()
+                    .map(|(id, name)| Choice::new(id.clone(), name.clone()))
+                    .collect();
+                let mut project_select = Select::new("linear-create-project", project_choices)
+                    .placeholder("Select Linear project")
+                    .label("Linear project")
+                    .size(ControlSize::Sm);
+                if let Some(selected) = dialog.selected_project.clone() {
+                    project_select = project_select.selected(selected);
+                }
+                let project_metadata = metadata.clone();
+                project_select = project_select.on_change(cx.listener(
+                    move |this, value: &SharedString, _window, cx| {
+                        if let Some(dialog) = this.linear_dialog.as_mut() {
+                            dialog.selected_project = if value.is_empty() {
+                                None
+                            } else {
+                                Some(value.to_string())
+                            };
+                            let team_id = dialog
+                                .selected_project
+                                .as_deref()
+                                .and_then(|project_id| project_metadata.project(project_id))
+                                .and_then(|project| {
+                                    let teams: Vec<&LinearTeam> = project
+                                        .teams
+                                        .iter()
+                                        .filter_map(|team| project_metadata.team(&team.id))
+                                        .collect();
+                                    (teams.len() == 1).then(|| teams[0].id.clone())
+                                });
+                            dialog.selected_team = team_id;
+                            let states = dialog
+                                .selected_team
+                                .as_deref()
+                                .and_then(|team_id| project_metadata.team(team_id))
+                                .map(|team| sorted_states(&team.states))
+                                .unwrap_or_default();
+                            dialog.selected_state = default_state(&states).map(|state| state.id);
+                            dialog.selected_assignee = None;
+                        }
+                        cx.notify();
+                    },
+                ));
+                fields = fields.child(
+                    div()
+                        .w(px(220.0))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(xs)
+                                .text_color(colors.fg_subtle)
+                                .child("Linear project"),
+                        )
+                        .child(project_select),
+                );
+                let team_choices: Vec<Choice> = dialog
+                    .selected_project
+                    .as_deref()
+                    .and_then(|project_id| metadata.project(project_id))
+                    .map(|project| {
+                        project
+                            .teams
+                            .iter()
+                            .map(|team| Choice::new(team.id.clone(), team.name.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let mut team_select = Select::new("linear-create-team", team_choices)
+                    .placeholder("Select team")
+                    .label("Team")
+                    .size(ControlSize::Sm);
+                if let Some(selected) = dialog.selected_team.clone() {
+                    team_select = team_select.selected(selected);
+                }
+                let team_metadata = metadata.clone();
+                team_select = team_select.on_change(cx.listener(
+                    move |this, value: &SharedString, _window, cx| {
+                        if let Some(dialog) = this.linear_dialog.as_mut() {
+                            dialog.selected_team = if value.is_empty() {
+                                None
+                            } else {
+                                Some(value.to_string())
+                            };
+                            let states = dialog
+                                .selected_team
+                                .as_deref()
+                                .and_then(|team_id| team_metadata.team(team_id))
+                                .map(|team| sorted_states(&team.states))
+                                .unwrap_or_default();
+                            dialog.selected_state = default_state(&states).map(|state| state.id);
+                            dialog.selected_assignee = None;
+                        }
+                        cx.notify();
+                    },
+                ));
+                fields = fields.child(
+                    div()
+                        .w(px(190.0))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(xs)
+                                .text_color(colors.fg_subtle)
+                                .child("Team"),
+                        )
+                        .child(team_select),
+                );
+                let selected_team = dialog
+                    .selected_team
+                    .as_deref()
+                    .and_then(|team_id| metadata.team(team_id));
+                let states = selected_team
+                    .map(|team| sorted_states(&team.states))
+                    .unwrap_or_default();
+                let state_choices: Vec<Choice> = states
+                    .iter()
+                    .map(|state| Choice::new(state.id.clone(), state.name.clone()))
+                    .collect();
+                let mut state_select = Select::new("linear-create-state", state_choices)
+                    .placeholder("Select state")
+                    .label("State")
+                    .size(ControlSize::Sm);
+                if let Some(selected) = dialog.selected_state.clone() {
+                    state_select = state_select.selected(selected);
+                }
+                state_select = state_select.on_change(cx.listener(
+                    |this, value: &SharedString, _window, cx| {
+                        if let Some(dialog) = this.linear_dialog.as_mut() {
+                            dialog.selected_state = if value.is_empty() {
+                                None
+                            } else {
+                                Some(value.to_string())
+                            };
+                        }
+                        cx.notify();
+                    },
+                ));
+                fields = fields.child(
+                    div()
+                        .w(px(170.0))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(xs)
+                                .text_color(colors.fg_subtle)
+                                .child("State"),
+                        )
+                        .child(state_select),
+                );
+                let members = selected_team.map(active_members).unwrap_or_default();
+                let mut assignee_choices = vec![Choice::new("", "Unassigned")];
+                assignee_choices.extend(
+                    members
+                        .iter()
+                        .map(|member| Choice::new(member.id.clone(), member.label())),
+                );
+                let assignee_select = Select::new("linear-create-assignee", assignee_choices)
+                    .label("Assignee")
+                    .size(ControlSize::Sm)
+                    .selected(dialog.selected_assignee.clone().unwrap_or_default())
+                    .on_change(cx.listener(|this, value: &SharedString, _window, cx| {
+                        if let Some(dialog) = this.linear_dialog.as_mut() {
+                            dialog.selected_assignee = if value.is_empty() {
+                                None
+                            } else {
+                                Some(value.to_string())
+                            };
+                        }
+                        cx.notify();
+                    }));
+                fields = fields.child(
+                    div()
+                        .w(px(190.0))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(xs)
+                                .text_color(colors.fg_subtle)
+                                .child("Assignee"),
+                        )
+                        .child(assignee_select),
+                );
+            }
+        }
+        let priority_choices: Vec<Choice> = priority_choices()
+            .into_iter()
+            .map(|(value, label)| Choice::new(value, label))
+            .collect();
+        let priority_select = Select::new("linear-issue-priority", priority_choices)
+            .label("Priority")
+            .size(ControlSize::Sm)
+            .selected(dialog.selected_priority.to_string())
+            .on_change(cx.listener(|this, value: &SharedString, _window, cx| {
+                if let Some(dialog) = this.linear_dialog.as_mut() {
+                    dialog.selected_priority = value.parse::<i32>().unwrap_or(0);
+                }
+                cx.notify();
+            }));
+        fields = fields.child(
+            div()
+                .w(px(170.0))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .text_size(xs)
+                        .text_color(colors.fg_subtle)
+                        .child("Priority"),
+                )
+                .child(priority_select),
+        );
+        body = body.child(fields);
+
+        if matches!(dialog.mode, LinearDialogMode::Edit { .. }) {
+            let mut comments_section = div().flex().flex_col().gap_2().child(
+                div()
+                    .text_size(xs)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.fg_subtle)
+                    .child("Comments"),
+            );
+            if dialog.comments_loading {
+                comments_section = comments_section.child(
+                    div()
+                        .text_size(sm)
+                        .text_color(colors.fg_muted)
+                        .child("Loading comments…"),
+                );
+            } else if let Some(error) = dialog.comments_error.as_ref() {
+                let view = cx.weak_entity();
+                comments_section = comments_section.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .text_size(sm)
+                                .text_color(colors.danger)
+                                .child(format!("Could not load comments: {error}")),
+                        )
+                        .child(
+                            Button::new("linear-comments-retry", "Retry")
+                                .size(ControlSize::Sm)
+                                .on_click(move |_, _, cx| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.retry_linear_comments(cx);
+                                    });
+                                }),
+                        ),
+                );
+            } else if dialog.comments.is_empty() {
+                comments_section = comments_section.child(
+                    div()
+                        .text_size(sm)
+                        .text_color(colors.fg_muted)
+                        .child("No comments."),
+                );
+            } else {
+                let rows: Vec<AnyElement> = dialog
+                    .comments
+                    .iter()
+                    .map(|comment| {
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_3()
+                            .rounded(theme.radius(Radius::Md))
+                            .bg(colors.sunken)
+                            .child(
+                                div()
+                                    .text_size(xs)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(colors.fg)
+                                    .child(
+                                        comment
+                                            .user
+                                            .as_ref()
+                                            .map(LinearUser::label)
+                                            .unwrap_or_else(|| "Unknown user".to_string()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(sm)
+                                    .text_color(colors.fg_muted)
+                                    .child(comment.body.clone()),
+                            )
+                            .into_any_element()
+                    })
+                    .collect();
+                comments_section =
+                    comments_section.child(div().flex().flex_col().gap_2().children(rows));
+            }
+            body = body.child(comments_section);
+        }
+        body.into_any_element()
     }
 }
 
@@ -7273,7 +10279,7 @@ impl Render for RepoticsApp {
         }
         self.reveal_active_header_tab();
         let body = if let Some(error) = &self.load_error
-            && self.page != AppPage::Dashboard
+            && !matches!(self.page, AppPage::Dashboard | AppPage::Linear)
         {
             div()
                 .size_full()
@@ -7295,6 +10301,7 @@ impl Render for RepoticsApp {
                 AppPage::Dashboard => self.dashboard_page(cx),
                 AppPage::Diagrams => self.diagrams_page(window, cx),
                 AppPage::Documentation => self.docs_page(window, cx),
+                AppPage::Linear => self.linear_page(cx),
                 AppPage::ClosableTab => self.closable_tab_page(window, cx),
             }
         };
@@ -7748,6 +10755,8 @@ mod tests {
             StartupPage::from_slug("docs"),
             Some(StartupPage::Documentation)
         );
+        assert_eq!(StartupPage::from_slug("linear"), Some(StartupPage::Linear));
+        assert_eq!(AppPage::Linear.slug(), "linear");
         assert_eq!(StartupPage::from_slug("unknown"), None);
     }
 

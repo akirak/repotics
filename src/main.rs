@@ -23,7 +23,7 @@ USAGE:
 
 OPTIONS:
     -w, --structurizr-workspace <file>        Open this workspace JSON or DSL file
-    -p, --page <dashboard|diagrams|docs|adrs>  Open on this page
+    -p, --page <dashboard|diagrams|docs|adrs|linear>  Open on this page
         --view <key>                          Open this view on the C4 page
         --edit                                Open the editable view in layout edit mode
         --theme <light|dark>                  Start in light or dark mode
@@ -116,10 +116,10 @@ fn parse_args() -> Result<ParsedArgs> {
             }
             "-p" | "--page" => {
                 let value = args.next().with_context(|| {
-                    format!("{arg} needs a page: dashboard, diagrams, docs or adrs")
+                    format!("{arg} needs a page: dashboard, diagrams, docs, adrs or linear")
                 })?;
                 parsed.page = Some(StartupPage::from_slug(&value).ok_or_else(|| {
-                    anyhow!("Unknown page {value}; use dashboard, diagrams, docs or adrs")
+                    anyhow!("Unknown page {value}; use dashboard, diagrams, docs, adrs or linear")
                 })?);
             }
             "--view" | "-v" => {
