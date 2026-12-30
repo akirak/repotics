@@ -73,6 +73,11 @@ impl LinearCredentials {
         updated.expires_at = unix_now().saturating_add(expires_in);
         updated
     }
+
+    /// Whether these credentials are the same authorization or a later token rotation.
+    pub fn supersedes(&self, current: &LinearCredentials) -> bool {
+        self.refresh_token == current.refresh_token || self.expires_at >= current.expires_at
+    }
 }
 
 impl fmt::Debug for LinearCredentials {
@@ -368,6 +373,26 @@ mod tests {
         assert_eq!(loaded.workspace_id, "ws");
         assert_eq!(loaded.viewer_id, "u");
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn newer_rotation_supersedes_but_a_stale_clone_does_not() {
+        let old = LinearCredentials {
+            workspace_id: "ws".into(),
+            workspace_name: "Workspace".into(),
+            viewer_id: "u".into(),
+            viewer_name: "User".into(),
+            access_token: "access-old".into(),
+            refresh_token: "refresh-old".into(),
+            expires_at: 1_000,
+        };
+        let mut newer = old.clone();
+        newer.access_token = "access-new".into();
+        newer.refresh_token = "refresh-new".into();
+        newer.expires_at = 2_000;
+        assert!(newer.supersedes(&old));
+        assert!(!old.supersedes(&newer));
+        assert!(old.supersedes(&old));
     }
 
     #[test]

@@ -371,6 +371,7 @@ pub struct RepoticsApp {
     linear_connection: Option<LinearCredentials>,
     linear_epoch: Arc<AtomicU64>,
     linear_store_lock: Arc<Mutex<()>>,
+    linear_refresh_lock: Arc<Mutex<()>>,
     linear_metadata: LinearLoad<LinearMetadata>,
     linear_metadata_generation: u64,
     linear_board: LinearBoardState,
@@ -515,6 +516,7 @@ impl RepoticsApp {
             linear_connection,
             linear_epoch: Arc::new(AtomicU64::new(0)),
             linear_store_lock: Arc::new(Mutex::new(())),
+            linear_refresh_lock: Arc::new(Mutex::new(())),
             linear_metadata: LinearLoad::Idle,
             linear_metadata_generation: 0,
             linear_board: LinearBoardState::default(),
@@ -7627,13 +7629,33 @@ impl RepoticsApp {
         ids
     }
 
-    fn apply_linear_credentials(&mut self, credentials: LinearCredentials) {
+    fn apply_linear_credentials(&mut self, credentials: &LinearCredentials) {
         if let Some(current) = &self.linear_connection
             && current.workspace_id == credentials.workspace_id
             && current.viewer_id == credentials.viewer_id
+            && credentials.supersedes(current)
         {
-            self.linear_connection = Some(credentials);
+            self.linear_connection = Some(credentials.clone());
         }
+    }
+
+    /// Expires the session only when `credentials` belong to the current connection;
+    /// a stale background task must not discard newer rotated credentials.
+    fn handle_linear_session_expired(
+        &mut self,
+        credentials: &LinearCredentials,
+        message: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let is_current = self.linear_connection.as_ref().is_some_and(|current| {
+            current.workspace_id == credentials.workspace_id
+                && current.viewer_id == credentials.viewer_id
+                && current.refresh_token == credentials.refresh_token
+        });
+        if is_current {
+            self.expire_linear_session(message, cx);
+        }
+        is_current
     }
 
     fn apply_linear_metadata(&mut self, metadata: LinearMetadata) {
@@ -7724,10 +7746,12 @@ impl RepoticsApp {
         let epoch = self.linear_epoch.clone();
         let task_epoch = epoch.clone();
         let store_lock = self.linear_store_lock.clone();
+        let refresh_lock = self.linear_refresh_lock.clone();
         let expected = epoch.load(Ordering::SeqCst);
         let task = cx.background_spawn(async move {
             let mut client =
-                LinearClient::new(credentials).with_epoch_guard(task_epoch, expected, store_lock);
+                LinearClient::new(credentials)
+                    .with_epoch_guard(task_epoch, expected, store_lock, refresh_lock);
             let result = client.fetch_metadata();
             let credentials = client.credentials().clone();
             (result, credentials)
@@ -7740,12 +7764,16 @@ impl RepoticsApp {
                 {
                     return;
                 }
-                this.apply_linear_credentials(credentials);
+                this.apply_linear_credentials(&credentials);
                 match result {
                     Ok(metadata) => this.apply_linear_metadata(metadata),
                     Err(LinearError::Cancelled) => return,
                     Err(LinearError::SessionExpired(message)) => {
-                        this.expire_linear_session(Some(message), cx);
+                        if this.handle_linear_session_expired(&credentials, Some(message), cx) {
+                            return;
+                        }
+                        this.linear_metadata = LinearLoad::Idle;
+                        this.start_linear_metadata_refresh(cx);
                         return;
                     }
                     Err(LinearError::Other(message)) => {
@@ -7794,10 +7822,12 @@ impl RepoticsApp {
         let epoch = self.linear_epoch.clone();
         let task_epoch = epoch.clone();
         let store_lock = self.linear_store_lock.clone();
+        let refresh_lock = self.linear_refresh_lock.clone();
         let expected = epoch.load(Ordering::SeqCst);
         let task = cx.background_spawn(async move {
             let mut client =
-                LinearClient::new(credentials).with_epoch_guard(task_epoch, expected, store_lock);
+                LinearClient::new(credentials)
+                    .with_epoch_guard(task_epoch, expected, store_lock, refresh_lock);
             let outcome: Result<(LinearMetadata, Vec<ColumnIssues>), LinearError> = (|| {
                 let metadata = match metadata_snapshot {
                     Some(metadata) => metadata,
@@ -7844,7 +7874,7 @@ impl RepoticsApp {
                 {
                     return;
                 }
-                this.apply_linear_credentials(credentials);
+                this.apply_linear_credentials(&credentials);
                 match outcome {
                     Ok((metadata, pages)) => {
                         this.apply_linear_metadata(metadata);
@@ -7866,7 +7896,11 @@ impl RepoticsApp {
                     }
                     Err(LinearError::Cancelled) => return,
                     Err(LinearError::SessionExpired(message)) => {
-                        this.expire_linear_session(Some(message), cx);
+                        if this.handle_linear_session_expired(&credentials, Some(message), cx) {
+                            return;
+                        }
+                        this.linear_board.loading = false;
+                        this.start_linear_board_refresh(cx);
                         return;
                     }
                     Err(LinearError::Other(message)) => {
@@ -7923,6 +7957,7 @@ impl RepoticsApp {
         let epoch = self.linear_epoch.clone();
         let task_epoch = epoch.clone();
         let store_lock = self.linear_store_lock.clone();
+        let refresh_lock = self.linear_refresh_lock.clone();
         let expected = epoch.load(Ordering::SeqCst);
         let query = IssueQuery {
             project_ids,
@@ -7932,7 +7967,8 @@ impl RepoticsApp {
         };
         let task = cx.background_spawn(async move {
             let mut client =
-                LinearClient::new(credentials).with_epoch_guard(task_epoch, expected, store_lock);
+                LinearClient::new(credentials)
+                    .with_epoch_guard(task_epoch, expected, store_lock, refresh_lock);
             let result = client.fetch_issue_page(query);
             let credentials = client.credentials().clone();
             (result, credentials)
@@ -7946,10 +7982,21 @@ impl RepoticsApp {
                 {
                     return;
                 }
-                this.apply_linear_credentials(credentials);
+                this.apply_linear_credentials(&credentials);
                 if let Err(LinearError::SessionExpired(message)) = &result {
-                    let message = message.clone();
-                    this.expire_linear_session(Some(message), cx);
+                    if this.handle_linear_session_expired(&credentials, Some(message.clone()), cx) {
+                        return;
+                    }
+                    if let Some(column) = this
+                        .linear_board
+                        .columns
+                        .iter_mut()
+                        .find(|column| column.key == key)
+                    {
+                        column.loading_more = false;
+                        column.error = Some(message.clone());
+                    }
+                    cx.notify();
                     return;
                 }
                 let Some(column) = this
@@ -8068,7 +8115,7 @@ impl RepoticsApp {
         cx.notify();
         let target = credentials.clone();
         let epoch = self.linear_epoch.clone();
-        let expected = epoch.load(Ordering::SeqCst);
+        let expected = epoch.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
         let task_epoch = epoch.clone();
         let store_lock = self.linear_store_lock.clone();
         let task = cx.background_spawn(async move {
@@ -8100,7 +8147,6 @@ impl RepoticsApp {
                                 );
                             }
                         }
-                        this.linear_epoch.fetch_add(1, Ordering::SeqCst);
                         this.linear_connection = Some(credentials.clone());
                         this.linear_metadata = LinearLoad::Idle;
                         this.linear_metadata_generation =
@@ -8134,6 +8180,19 @@ impl RepoticsApp {
                             Severity::Danger,
                             cx,
                         );
+                        this.linear_metadata = LinearLoad::Idle;
+                        this.linear_metadata_generation =
+                            this.linear_metadata_generation.wrapping_add(1);
+                        this.linear_board = LinearBoardState::default();
+                        this.linear_board_generation = this.linear_board_generation.wrapping_add(1);
+                        this.linear_dialog_generation =
+                            this.linear_dialog_generation.wrapping_add(1);
+                        this.linear_dialog = None;
+                        if this.page == AppPage::Dashboard {
+                            this.start_linear_metadata_refresh(cx);
+                        } else if this.page == AppPage::Linear {
+                            this.start_linear_board_refresh(cx);
+                        }
                         cx.notify();
                     }
                 }
@@ -8506,10 +8565,12 @@ impl RepoticsApp {
         let epoch = self.linear_epoch.clone();
         let task_epoch = epoch.clone();
         let store_lock = self.linear_store_lock.clone();
+        let refresh_lock = self.linear_refresh_lock.clone();
         let expected = epoch.load(Ordering::SeqCst);
         let task = cx.background_spawn(async move {
             let mut client =
-                LinearClient::new(credentials).with_epoch_guard(task_epoch, expected, store_lock);
+                LinearClient::new(credentials)
+                    .with_epoch_guard(task_epoch, expected, store_lock, refresh_lock);
             let result = client.fetch_comments(&issue_id);
             let credentials = client.credentials().clone();
             (result, credentials)
@@ -8522,10 +8583,18 @@ impl RepoticsApp {
                 {
                     return;
                 }
-                this.apply_linear_credentials(credentials);
+                this.apply_linear_credentials(&credentials);
                 if let Err(LinearError::SessionExpired(message)) = &result {
-                    let message = message.clone();
-                    this.expire_linear_session(Some(message), cx);
+                    if this.handle_linear_session_expired(&credentials, Some(message.clone()), cx) {
+                        return;
+                    }
+                    if let Some(dialog) = this.linear_dialog.as_mut()
+                        && dialog.comments_generation == comments_generation
+                    {
+                        dialog.comments_loading = false;
+                        dialog.comments_error = Some(message.clone());
+                    }
+                    cx.notify();
                     return;
                 }
                 let Some(dialog) = this.linear_dialog.as_mut() else {
@@ -8705,10 +8774,12 @@ impl RepoticsApp {
         let epoch = self.linear_epoch.clone();
         let task_epoch = epoch.clone();
         let store_lock = self.linear_store_lock.clone();
+        let refresh_lock = self.linear_refresh_lock.clone();
         let expected = epoch.load(Ordering::SeqCst);
         let task = cx.background_spawn(async move {
             let mut client =
-                LinearClient::new(credentials).with_epoch_guard(task_epoch, expected, store_lock);
+                LinearClient::new(credentials)
+                    .with_epoch_guard(task_epoch, expected, store_lock, refresh_lock);
             let result = match mutation {
                 LinearMutation::Create { input } => client.create_issue(input),
                 LinearMutation::Update { issue_id, input } => client.update_issue(&issue_id, input),
@@ -8724,10 +8795,20 @@ impl RepoticsApp {
                 {
                     return;
                 }
-                this.apply_linear_credentials(credentials);
+                this.apply_linear_credentials(&credentials);
                 if let Err(LinearError::SessionExpired(message)) = &result {
-                    let message = message.clone();
-                    this.expire_linear_session(Some(message), cx);
+                    if this.handle_linear_session_expired(&credentials, Some(message.clone()), cx) {
+                        return;
+                    }
+                    if let Some(dialog) = this.linear_dialog.as_mut() {
+                        dialog.saving = false;
+                    }
+                    this.notify(
+                        format!("Could not save the issue: {}", message),
+                        Severity::Danger,
+                        cx,
+                    );
+                    cx.notify();
                     return;
                 }
                 match result {

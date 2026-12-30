@@ -185,7 +185,7 @@ pub fn fetch_viewer_identity(
 pub struct LinearClient {
     agent: ureq::Agent,
     credentials: LinearCredentials,
-    epoch_guard: Option<(Arc<AtomicU64>, u64, Arc<Mutex<()>>)>,
+    epoch_guard: Option<(Arc<AtomicU64>, u64, Arc<Mutex<()>>, Arc<Mutex<()>>)>,
 }
 
 impl LinearClient {
@@ -203,8 +203,9 @@ impl LinearClient {
         epoch: Arc<AtomicU64>,
         expected: u64,
         store_lock: Arc<Mutex<()>>,
+        refresh_lock: Arc<Mutex<()>>,
     ) -> Self {
-        self.epoch_guard = Some((epoch, expected, store_lock));
+        self.epoch_guard = Some((epoch, expected, store_lock, refresh_lock));
         self
     }
 
@@ -213,25 +214,99 @@ impl LinearClient {
     }
 
     fn refresh(&mut self) -> Result<(), LinearError> {
-        let tokens = oauth::refresh_tokens(&self.agent, &self.credentials.refresh_token)?;
+        let Some((epoch, expected, store_lock, refresh_lock)) = self.epoch_guard.clone() else {
+            let tokens = oauth::refresh_tokens(&self.agent, &self.credentials.refresh_token)?;
+            let updated = self.credentials.with_tokens(
+                tokens.access_token,
+                tokens.refresh_token,
+                tokens.expires_in,
+            );
+            credentials::save(&updated)?;
+            self.credentials = updated;
+            return Ok(());
+        };
+        // Serialize the whole refresh sequence across tasks so two clients cannot
+        // consume one rotating refresh token concurrently.
+        let _refresh_guard = refresh_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        {
+            let _guard = store_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.check_epoch(&epoch, expected)?;
+            if self.adopt_stored_if_newer()?
+                && credentials::unix_now().saturating_add(300) < self.credentials.expires_at
+            {
+                return Ok(());
+            }
+        }
+        let tokens = match oauth::refresh_tokens(&self.agent, &self.credentials.refresh_token) {
+            Ok(tokens) => tokens,
+            Err(error) => {
+                let _guard = store_lock
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                self.check_epoch(&epoch, expected)?;
+                if self.adopt_stored_if_newer()? {
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
         let updated = self.credentials.with_tokens(
             tokens.access_token,
             tokens.refresh_token,
             tokens.expires_in,
         );
-        if let Some((epoch, expected, store_lock)) = &self.epoch_guard {
+        {
             let _guard = store_lock
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if epoch.load(Ordering::SeqCst) != *expected {
-                return Err(LinearError::Cancelled);
+            self.check_epoch(&epoch, expected)?;
+            if self.adopt_stored_if_newer()? {
+                return Ok(());
             }
-            credentials::save(&updated)?;
-        } else {
             credentials::save(&updated)?;
         }
         self.credentials = updated;
         Ok(())
+    }
+
+    fn check_epoch(
+        &self,
+        epoch: &Arc<AtomicU64>,
+        expected: u64,
+    ) -> Result<(), LinearError> {
+        if epoch.load(Ordering::SeqCst) != expected {
+            return Err(LinearError::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// Adopts credentials another task persisted after this client was created, so a
+    /// stale client never overwrites or expires a newer connection.
+    fn adopt_stored_if_newer(&mut self) -> Result<bool, LinearError> {
+        let stored = match credentials::load() {
+            Ok(Some(stored)) => stored,
+            Ok(None) => return Ok(false),
+            Err(error) => {
+                log::warn!(
+                    "Could not read stored Linear credentials while refreshing: {}",
+                    error.message()
+                );
+                return Ok(false);
+            }
+        };
+        if stored.workspace_id != self.credentials.workspace_id
+            || stored.viewer_id != self.credentials.viewer_id
+            || stored.refresh_token == self.credentials.refresh_token
+            || !stored.supersedes(&self.credentials)
+        {
+            return Ok(false);
+        }
+        self.credentials = stored;
+        Ok(true)
     }
 
     fn graphql(&mut self, query: &str, variables: Value) -> Result<Value, LinearError> {

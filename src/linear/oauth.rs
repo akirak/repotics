@@ -148,7 +148,10 @@ fn form_encode(pairs: &[(&str, &str)]) -> String {
 #[derive(Debug, PartialEq, Eq)]
 enum CallbackParams {
     Code { code: String, state: Option<String> },
-    Denied(String),
+    Denied {
+        message: String,
+        state: Option<String>,
+    },
     NotFound,
     Invalid(String),
 }
@@ -171,6 +174,7 @@ fn parse_callback(target: &str) -> CallbackParams {
         };
         params.insert(key, value);
     }
+    let state = params.get("state").cloned();
     if let Some(error) = params.get("error") {
         let description = params
             .get("error_description")
@@ -181,13 +185,15 @@ fn parse_callback(target: &str) -> CallbackParams {
         } else {
             format!("Linear authorization was not granted: {error} ({description})")
         };
-        return CallbackParams::Denied(message);
+        return CallbackParams::Denied { message, state };
     }
-    let Some(code) = params.get("code").filter(|code| !code.is_empty()).cloned() else {
-        return CallbackParams::Denied("Linear did not return an authorization code.".to_string());
-    };
-    let state = params.get("state").cloned();
-    CallbackParams::Code { code, state }
+    match params.get("code").filter(|code| !code.is_empty()).cloned() {
+        Some(code) => CallbackParams::Code { code, state },
+        None => CallbackParams::Denied {
+            message: "Linear did not return an authorization code.".to_string(),
+            state,
+        },
+    }
 }
 
 fn callback_page(title: &str, message: &str) -> String {
@@ -245,13 +251,10 @@ fn wait_for_callback(listener: &TcpListener, expected_state: &str) -> Result<Str
                         if state.as_deref() != Some(expected_state) {
                             let body = callback_page(
                                 "Linear sign-in failed",
-                                "The sign-in response could not be verified. Return to Repotics and try again.",
+                                "This response does not belong to the current sign-in attempt. Return to Repotics and try again.",
                             );
                             write_http_response(&mut stream, "400 Bad Request", &body);
-                            return Err(LinearError::Other(
-                                "Linear sign-in could not be verified (state mismatch)."
-                                    .to_string(),
-                            ));
+                            continue;
                         }
                         let body = callback_page(
                             "Signed in to Linear",
@@ -260,7 +263,15 @@ fn wait_for_callback(listener: &TcpListener, expected_state: &str) -> Result<Str
                         write_http_response(&mut stream, "200 OK", &body);
                         return Ok(code);
                     }
-                    CallbackParams::Denied(message) => {
+                    CallbackParams::Denied { message, state } => {
+                        if state.as_deref() != Some(expected_state) {
+                            let body = callback_page(
+                                "Linear sign-in failed",
+                                "This response does not belong to the current sign-in attempt. Return to Repotics and try again.",
+                            );
+                            write_http_response(&mut stream, "400 Bad Request", &body);
+                            continue;
+                        }
                         let body = callback_page(
                             "Linear sign-in was not completed",
                             "You can close this tab and return to Repotics.",
@@ -268,15 +279,13 @@ fn wait_for_callback(listener: &TcpListener, expected_state: &str) -> Result<Str
                         write_http_response(&mut stream, "400 Bad Request", &body);
                         return Err(LinearError::Other(message));
                     }
-                    CallbackParams::Invalid(error) => {
+                    CallbackParams::Invalid(_error) => {
                         let body = callback_page(
                             "Linear sign-in failed",
                             "The sign-in response was malformed. Return to Repotics and try again.",
                         );
                         write_http_response(&mut stream, "400 Bad Request", &body);
-                        return Err(LinearError::Other(format!(
-                            "Linear sign-in returned an invalid callback: {error}"
-                        )));
+                        continue;
                     }
                 }
             }
@@ -543,13 +552,69 @@ mod tests {
         );
         assert!(matches!(
             parse_callback("/oauth/callback?error=access_denied&error_description=no"),
-            CallbackParams::Denied(_)
+            CallbackParams::Denied { .. }
         ));
         assert_eq!(parse_callback("/favicon.ico"), CallbackParams::NotFound);
         assert!(matches!(
             parse_callback("/oauth/callback?state=xyz"),
-            CallbackParams::Denied(_)
+            CallbackParams::Denied { .. }
         ));
+    }
+
+    #[test]
+    fn forged_callbacks_do_not_end_sign_in_before_the_real_callback() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let forged = [
+                "/oauth/callback?error=access_denied&error_description=spoofed",
+                "/oauth/callback?error=access_denied&state=wrong",
+                "/oauth/callback?code=bad&state=wrong",
+                "/oauth/callback?code=%zz&state=expected",
+            ];
+            for target in forged {
+                let mut stream = TcpStream::connect(address).unwrap();
+                let request = format!("GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+                stream.write_all(request.as_bytes()).unwrap();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+                let mut response = String::new();
+                let _ = stream.read_to_string(&mut response);
+                assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+            }
+            let mut stream = TcpStream::connect(address).unwrap();
+            let request = "GET /oauth/callback?code=good&state=expected HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+            stream.write_all(request.as_bytes()).unwrap();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let mut response = String::new();
+            let _ = stream.read_to_string(&mut response);
+            assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+        });
+        assert_eq!(wait_for_callback(&listener, "expected").unwrap(), "good");
+        client.join().unwrap();
+    }
+
+    #[test]
+    fn denial_with_the_expected_state_ends_sign_in() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).unwrap();
+            let request = "GET /oauth/callback?error=access_denied&state=expected HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+            stream.write_all(request.as_bytes()).unwrap();
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let mut response = String::new();
+            let _ = stream.read_to_string(&mut response);
+            assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        });
+        let error = wait_for_callback(&listener, "expected").unwrap_err();
+        assert!(error.message().contains("access_denied"));
+        client.join().unwrap();
     }
 
     #[test]
