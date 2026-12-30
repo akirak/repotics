@@ -10,6 +10,8 @@ Repotics can connect to a Linear workspace and show the issues of associated Lin
 
 The Linear access and refresh tokens are stored encrypted under `$XDG_DATA_HOME/repotics/linear/credentials.enc`, with the encryption key in the OS keychain. Signing out keeps project associations so signing back into the same workspace restores them. Connecting a different Linear workspace asks before removing the previous workspace's associations.
 
+Repotics ignores browser requests to the sign-in callback address that do not belong to the pending sign-in, so a stray page cannot cancel it. Cancelling the workspace-switch confirmation revokes that sign-in's authorization. Project associations live under `$XDG_DATA_HOME/repotics/linear-projects.json`: Repotics writes the file atomically with owner-only permissions and leaves an unreadable file in place.
+
 ## Linear tab
 
 - The **Linear card** shows the signed-in workspace and viewer, the number and names of associated Linear projects, and when issues were last fetched.

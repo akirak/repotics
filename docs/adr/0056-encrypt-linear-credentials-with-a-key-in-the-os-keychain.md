@@ -4,7 +4,9 @@ Date: 2026-12-29
 
 ## Status
 
-Accepted
+Amended
+
+Amended by [58. Harden Linear sign-in and credential persistence](0058-harden-linear-sign-in-and-credential-persistence.md).
 
 ## Context
 
