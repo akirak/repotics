@@ -4,7 +4,9 @@
 use std::{
     collections::BTreeMap,
     fs,
+    io::Write as _,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context as _, Result};
@@ -53,61 +55,77 @@ impl LinearAssociations {
     fn load_from(store_path: Option<PathBuf>) -> Self {
         let mut projects: BTreeMap<String, ProjectLinearState> = BTreeMap::new();
         let mut rewrite = false;
-        if let Some(store_path) = &store_path
-            && let Ok(text) = fs::read_to_string(store_path)
-        {
-            match serde_json::from_str::<BTreeMap<String, StoredProject>>(&text) {
-                Ok(stored) => {
-                    for (raw_project, stored_project) in stored {
-                        let Some(project) = canonical_project(Path::new(&raw_project)) else {
-                            rewrite = true;
-                            continue;
-                        };
-                        let key = project_store_key(&project);
-                        if key != raw_project {
-                            rewrite = true;
-                        }
-                        let (associations, last_issues_fetched_at) = match stored_project {
-                            StoredProject::Legacy(associations) => {
+        if let Some(store_path) = &store_path {
+            let text = match fs::read_to_string(store_path) {
+                Ok(text) => Some(text),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => {
+                    log::warn!(
+                        "Could not read Linear project associations at {}: {error}",
+                        store_path.display()
+                    );
+                    None
+                }
+            };
+            if let Some(text) = text {
+                match serde_json::from_str::<BTreeMap<String, StoredProject>>(&text) {
+                    Ok(stored) => {
+                        for (raw_project, stored_project) in stored {
+                            let Some(project) = canonical_project(Path::new(&raw_project)) else {
                                 rewrite = true;
-                                (associations, None)
+                                continue;
+                            };
+                            let key = project_store_key(&project);
+                            if key != raw_project {
+                                rewrite = true;
                             }
-                            StoredProject::Record(record) => {
-                                (record.associations, record.last_issues_fetched_at)
+                            let (associations, last_issues_fetched_at) = match stored_project {
+                                StoredProject::Legacy(associations) => {
+                                    rewrite = true;
+                                    (associations, None)
+                                }
+                                StoredProject::Record(record) => {
+                                    (record.associations, record.last_issues_fetched_at)
+                                }
+                            };
+                            let before = associations.len();
+                            let mut unique = Vec::new();
+                            for association in associations {
+                                if association.project_id.trim().is_empty() {
+                                    rewrite = true;
+                                    continue;
+                                }
+                                if unique.iter().any(|existing: &LinearProjectAssociation| {
+                                    existing.project_id == association.project_id
+                                }) {
+                                    rewrite = true;
+                                    continue;
+                                }
+                                unique.push(association);
                             }
-                        };
-                        let before = associations.len();
-                        let mut unique = Vec::new();
-                        for association in associations {
-                            if association.project_id.trim().is_empty() {
+                            if unique.len() != before {
+                                rewrite = true;
+                            }
+                            if unique.is_empty() {
                                 rewrite = true;
                                 continue;
                             }
-                            if unique.iter().any(|existing: &LinearProjectAssociation| {
-                                existing.project_id == association.project_id
-                            }) {
-                                rewrite = true;
-                                continue;
-                            }
-                            unique.push(association);
+                            projects.insert(
+                                key,
+                                ProjectLinearState {
+                                    associations: unique,
+                                    last_issues_fetched_at,
+                                },
+                            );
                         }
-                        if unique.len() != before {
-                            rewrite = true;
-                        }
-                        if unique.is_empty() {
-                            rewrite = true;
-                            continue;
-                        }
-                        projects.insert(
-                            key,
-                            ProjectLinearState {
-                                associations: unique,
-                                last_issues_fetched_at,
-                            },
+                    }
+                    Err(error) => {
+                        log::warn!(
+                            "Could not parse Linear project associations at {}: {error}; leaving the file untouched",
+                            store_path.display()
                         );
                     }
                 }
-                Err(_) => rewrite = true,
             }
         }
         let store = Self {
@@ -281,14 +299,44 @@ impl LinearAssociations {
             fs::create_dir_all(parent)
                 .with_context(|| format!("Creating data directory {}", parent.display()))?;
         }
-        let text = serde_json::to_string_pretty(&self.projects)?;
-        fs::write(store_path, format!("{text}\n")).with_context(|| {
+        let text = format!("{}\n", serde_json::to_string_pretty(&self.projects)?);
+        write_atomic(store_path, &text).with_context(|| {
             format!(
                 "Writing Linear project associations {}",
                 store_path.display()
             )
         })
     }
+}
+
+fn write_atomic(store_path: &Path, text: &str) -> std::io::Result<()> {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let temp = store_path.with_file_name(format!(
+        ".linear-projects-{}-{nanos}.tmp",
+        std::process::id()
+    ));
+    let result = (|| -> std::io::Result<()> {
+        let mut options = fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&temp)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, store_path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -451,6 +499,36 @@ mod tests {
         assert_eq!(store.associations(&canonical)[0].project_id, "lp2");
         assert_eq!(store.associations(&canonical)[0].name, "Renamed");
         assert_eq!(store.last_issues_fetched_at(&canonical), None);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn malformed_store_is_preserved_and_not_overwritten() {
+        let root = temp_root("corrupt");
+        let store_path = root.join("linear-projects.json");
+        let corrupted = "{ not valid json";
+        fs::write(&store_path, corrupted).unwrap();
+        let store = LinearAssociations::load_from(Some(store_path.clone()));
+        assert!(store.associations(Path::new("/nonexistent")).is_empty());
+        assert_eq!(fs::read_to_string(&store_path).unwrap(), corrupted);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saved_store_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_root("mode");
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        let store_path = root.join("linear-projects.json");
+        let mut store = LinearAssociations::load_from(Some(store_path.clone()));
+        store
+            .add(&project, association("w1", "lp1", "One"))
+            .unwrap();
+        let mode = fs::metadata(&store_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
         fs::remove_dir_all(&root).unwrap();
     }
 

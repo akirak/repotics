@@ -155,7 +155,14 @@ fn save_to(
     })?;
     let encrypted = encrypt(key, &plaintext)?;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder.create(parent).map_err(|error| {
             LinearError::Other(format!(
                 "Could not create Linear credential directory {}: {error}",
                 parent.display()
@@ -171,6 +178,11 @@ fn save_to(
     let result = (|| -> std::io::Result<()> {
         let mut options = OpenOptions::new();
         options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600);
+        }
         let mut file = options.open(&temp)?;
         set_private_file(&temp);
         file.write_all(&encrypted)?;

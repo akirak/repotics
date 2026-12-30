@@ -8132,6 +8132,7 @@ impl RepoticsApp {
             let _ = this.update(cx, |this, cx| {
                 this.linear_signing_in = false;
                 if epoch.load(Ordering::SeqCst) != expected {
+                    this.revoke_linear_token(&credentials, cx);
                     cx.notify();
                     return;
                 }
@@ -8175,6 +8176,7 @@ impl RepoticsApp {
                         cx.notify();
                     }
                     Err(error) => {
+                        this.revoke_linear_token(&credentials, cx);
                         this.notify(
                             format!("Could not store Linear credentials: {}", error.message()),
                             Severity::Danger,
@@ -8209,10 +8211,30 @@ impl RepoticsApp {
     }
 
     fn cancel_linear_switch(&mut self, cx: &mut Context<Self>) {
-        if self.linear_switch.take().is_some() {
+        if let Some(pending) = self.linear_switch.take() {
             self.linear_signing_in = false;
+            self.revoke_linear_token(&pending.credentials, cx);
             cx.notify();
         }
+    }
+
+    /// Best-effort revocation of a token that was issued but will not be stored.
+    fn revoke_linear_token(&self, credentials: &LinearCredentials, cx: &mut Context<Self>) {
+        let (token, hint) = if credentials.refresh_token.trim().is_empty() {
+            (credentials.access_token.clone(), "access_token")
+        } else {
+            (credentials.refresh_token.clone(), "refresh_token")
+        };
+        let task = cx.background_spawn(async move {
+            let agent = linear::api::http_agent();
+            if let Err(error) = linear::oauth::revoke_token(&agent, &token, hint) {
+                log::warn!("Could not revoke Linear token: {}", error.message());
+            }
+        });
+        cx.spawn(async move |_this, _cx| {
+            let _ = task.await;
+        })
+        .detach();
     }
 
     fn sign_out_linear(&mut self, cx: &mut Context<Self>) {
@@ -8242,21 +8264,7 @@ impl RepoticsApp {
                 cx,
             );
         }
-        let (token, hint) = if connection.refresh_token.trim().is_empty() {
-            (connection.access_token.clone(), "access_token")
-        } else {
-            (connection.refresh_token.clone(), "refresh_token")
-        };
-        let task = cx.background_spawn(async move {
-            let agent = linear::api::http_agent();
-            if let Err(error) = linear::oauth::revoke_token(&agent, &token, hint) {
-                log::warn!("Could not revoke Linear token: {}", error.message());
-            }
-        });
-        cx.spawn(async move |_this, _cx| {
-            let _ = task.await;
-        })
-        .detach();
+        self.revoke_linear_token(&connection, cx);
         self.notify(
             "Signed out of Linear. Project associations are kept.",
             Severity::Info,
