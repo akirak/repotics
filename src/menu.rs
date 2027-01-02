@@ -136,6 +136,7 @@ pub(crate) fn menus(platform: MenuPlatform) -> Vec<AppMenu> {
             MenuEntry::Command(ApplicationCommand::Documentation),
             MenuEntry::Command(ApplicationCommand::Linear),
             MenuEntry::Command(ApplicationCommand::WorkspaceAdrs),
+            MenuEntry::Command(ApplicationCommand::FindInDocument),
             MenuEntry::Separator,
             MenuEntry::Command(ApplicationCommand::ToggleTheme),
             MenuEntry::CommandPalette,
@@ -202,6 +203,24 @@ mod tests {
                 !file
                     .items
                     .contains(&MenuEntry::Command(ApplicationCommand::OpenWithEditor))
+            );
+        }
+    }
+
+    #[test]
+    fn find_in_document_lives_in_the_view_menu() {
+        for platform in [MenuPlatform::Linux, MenuPlatform::MacOs] {
+            let menus = menus(platform);
+            let view = menus.iter().find(|menu| menu.title == "View").unwrap();
+            let edit = menus.iter().find(|menu| menu.title == "Edit").unwrap();
+            assert!(
+                view.items
+                    .contains(&MenuEntry::Command(ApplicationCommand::FindInDocument))
+            );
+            assert!(
+                !edit
+                    .items
+                    .contains(&MenuEntry::Command(ApplicationCommand::FindInDocument))
             );
         }
     }

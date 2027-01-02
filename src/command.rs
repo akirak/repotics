@@ -18,6 +18,11 @@ pub(crate) const OPEN_WITH_EDITOR_SHORTCUT: &str = "cmd-e";
 pub(crate) const OPEN_WITH_EDITOR_SHORTCUT: &str = "ctrl-e";
 
 #[cfg(target_os = "macos")]
+pub(crate) const FIND_IN_DOCUMENT_SHORTCUT: &str = "cmd-f";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const FIND_IN_DOCUMENT_SHORTCUT: &str = "ctrl-f";
+
+#[cfg(target_os = "macos")]
 pub(crate) const COMMAND_PALETTE_SHORTCUT: &str = "cmd-shift-p";
 #[cfg(not(target_os = "macos"))]
 pub(crate) const COMMAND_PALETTE_SHORTCUT: &str = "ctrl-shift-p";
@@ -65,6 +70,7 @@ pub(crate) enum ApplicationCommand {
     Documentation,
     DoneEditing,
     EditLayout,
+    FindInDocument,
     Linear,
     NewIssue,
     NewWindow,
@@ -81,7 +87,7 @@ pub(crate) enum ApplicationCommand {
 
 impl ApplicationCommand {
     /// Every application command in title order.
-    pub(crate) const ALL: [Self; 27] = [
+    pub(crate) const ALL: [Self; 28] = [
         Self::AlignBottom,
         Self::AlignHorizontalCenters,
         Self::AlignLeft,
@@ -97,6 +103,7 @@ impl ApplicationCommand {
         Self::Documentation,
         Self::DoneEditing,
         Self::EditLayout,
+        Self::FindInDocument,
         Self::Linear,
         Self::NewIssue,
         Self::NewWindow,
@@ -128,6 +135,7 @@ impl ApplicationCommand {
             Self::Documentation => "Documentation",
             Self::DoneEditing => "Done editing",
             Self::EditLayout => "Edit layout",
+            Self::FindInDocument => "Find in document",
             Self::Linear => "Linear",
             Self::NewIssue => "New issue (Linear)",
             Self::NewWindow => "New window",
@@ -148,6 +156,7 @@ impl ApplicationCommand {
             Self::NewWindow => Some(NEW_WINDOW_SHORTCUT),
             Self::OpenDirectory => Some(OPEN_DIRECTORY_SHORTCUT),
             Self::OpenWithEditor => Some(OPEN_WITH_EDITOR_SHORTCUT),
+            Self::FindInDocument => Some(FIND_IN_DOCUMENT_SHORTCUT),
             Self::QuickOpen => Some(QUICK_OPEN_SHORTCUT),
             _ => None,
         }
@@ -333,6 +342,7 @@ mod tests {
         assert_eq!(
             with_shortcuts,
             vec![
+                ApplicationCommand::FindInDocument,
                 ApplicationCommand::NewWindow,
                 ApplicationCommand::OpenDirectory,
                 ApplicationCommand::OpenWithEditor,
@@ -345,5 +355,11 @@ mod tests {
     #[test]
     fn open_with_editor_uses_ctrl_e() {
         assert_eq!(OPEN_WITH_EDITOR_SHORTCUT, "ctrl-e");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn find_in_document_uses_ctrl_f() {
+        assert_eq!(FIND_IN_DOCUMENT_SHORTCUT, "ctrl-f");
     }
 }

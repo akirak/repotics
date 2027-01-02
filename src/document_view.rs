@@ -279,6 +279,69 @@ fn heading_slug(label: &str) -> String {
     slug
 }
 
+/// Case-insensitive literal occurrences of `query` in `text`, as byte ranges in source order.
+///
+/// Ranges are non-overlapping and match through Unicode lowercase folding of each character.
+pub fn find_matches(text: &str, query: &str) -> Vec<Range<usize>> {
+    let needle = query.to_lowercase();
+    if needle.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    let mut folded = String::new();
+    let mut origins: Vec<(usize, usize)> = Vec::with_capacity(text.len());
+    for (start, character) in text.char_indices() {
+        let end = start + character.len_utf8();
+        let lower: String = character.to_lowercase().collect();
+        for _ in lower.bytes() {
+            origins.push((start, end));
+        }
+        folded.push_str(&lower);
+    }
+    let mut matches = Vec::new();
+    let mut from = 0;
+    while let Some(offset) = folded[from..].find(&needle) {
+        let start = from + offset;
+        let end = start + needle.len();
+        if start >= end {
+            break;
+        }
+        let (origin_start, _) = origins[start];
+        let (_, origin_end) = origins[end - 1];
+        matches.push(origin_start..origin_end);
+        from = end;
+    }
+    matches
+}
+
+/// The query to prefill from a document selection: the trimmed text when it is non-empty and single-line.
+pub fn find_query_from_selection(selected: &str) -> String {
+    let trimmed = selected.trim();
+    if trimmed.is_empty() || trimmed.contains(['\n', '\r']) {
+        String::new()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// The current match after the rendered text changed.
+///
+/// Keeps the previous match's index when that range still exists, otherwise starts at the first match
+/// and returns it to reveal. An empty match list has no current match.
+pub fn find_current_after_change(
+    previous: Option<&Range<usize>>,
+    matches: &[Range<usize>],
+) -> (usize, Option<Range<usize>>) {
+    if matches.is_empty() {
+        return (0, None);
+    }
+    if let Some(previous) = previous
+        && let Some(index) = matches.iter().position(|candidate| candidate == previous)
+    {
+        return (index, None);
+    }
+    (0, matches.first().cloned())
+}
+
 /// Scroll an enclosing scroll container so a revealed line is visible.
 pub fn reveal_in_scroll(handle: &ScrollHandle, line: Bounds<Pixels>) {
     let viewport = handle.bounds();
@@ -681,5 +744,56 @@ mod tests {
         assert!(styles.iter().any(|(range, style)| {
             &text[range.clone()] == "1" && style.color == Some(palette.number)
         }));
+    }
+
+    #[test]
+    fn find_matches_are_case_insensitive_and_ordered() {
+        let text = "One fish, two Fish, red fish.";
+        let matches = find_matches(text, "FISH");
+        assert_eq!(matches, vec![4..8, 14..18, 24..28]);
+        assert!(
+            matches
+                .iter()
+                .all(|range| &text[range.clone()] == "fish" || &text[range.clone()] == "Fish")
+        );
+        assert!(find_matches(text, "cat").is_empty());
+        assert!(find_matches(text, "").is_empty());
+    }
+
+    #[test]
+    fn find_matches_keep_original_offsets_for_unfolded_characters() {
+        let text = "Über alles, über alles";
+        let matches = find_matches(text, "ÜBER");
+        assert_eq!(matches.len(), 2);
+        assert_eq!(&text[matches[0].clone()], "Über");
+        assert_eq!(&text[matches[1].clone()], "über");
+    }
+
+    #[test]
+    fn find_matches_are_non_overlapping() {
+        assert_eq!(find_matches("aaaa", "aa"), vec![0..2, 2..4]);
+    }
+
+    #[test]
+    fn find_query_prefills_only_single_line_selections() {
+        assert_eq!(find_query_from_selection("  needle \n"), "needle");
+        assert_eq!(find_query_from_selection("line one\nline two"), "");
+        assert_eq!(find_query_from_selection("   "), "");
+        assert_eq!(find_query_from_selection(""), "");
+    }
+
+    #[test]
+    fn find_current_after_change_keeps_a_surviving_match_and_resets_a_lost_one() {
+        let matches = vec![2..6, 10..14, 20..24];
+        assert_eq!(
+            find_current_after_change(Some(&(10..14)), &matches),
+            (1, None)
+        );
+        assert_eq!(
+            find_current_after_change(Some(&(99..103)), &matches),
+            (0, Some(2..6))
+        );
+        assert_eq!(find_current_after_change(None, &matches), (0, Some(2..6)));
+        assert_eq!(find_current_after_change(Some(&(2..6)), &[]), (0, None));
     }
 }

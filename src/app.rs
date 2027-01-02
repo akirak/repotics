@@ -40,15 +40,16 @@ use gpui::{
     WindowBounds, WindowOptions, actions, anchored, div, point, prelude::*, px, size,
 };
 use gpui_kit::base::{
-    MarkdownExtensions, SelectionFormat, TextSelection, TextSelectionLayer, TextView, TextViewState,
+    MarkdownExtensions, RangeHighlight, RenderedText, SelectionFormat, TextSelection,
+    TextSelectionLayer, TextView, TextViewState,
 };
 
 use crate::{
     command::{
-        ApplicationCommand, CLOSE_TAB_SHORTCUT, COMMAND_PALETTE_SHORTCUT, NEW_WINDOW_SHORTCUT,
-        NEXT_TAB_SHORTCUT, OPEN_DIRECTORY_SHORTCUT, OPEN_WITH_EDITOR_SHORTCUT,
-        PREVIOUS_TAB_SHORTCUT, PaletteCommand, PaletteEntry, QUICK_OPEN_SHORTCUT, QUIT_SHORTCUT,
-        filter_commands,
+        ApplicationCommand, CLOSE_TAB_SHORTCUT, COMMAND_PALETTE_SHORTCUT,
+        FIND_IN_DOCUMENT_SHORTCUT, NEW_WINDOW_SHORTCUT, NEXT_TAB_SHORTCUT, OPEN_DIRECTORY_SHORTCUT,
+        OPEN_WITH_EDITOR_SHORTCUT, PREVIOUS_TAB_SHORTCUT, PaletteCommand, PaletteEntry,
+        QUICK_OPEN_SHORTCUT, QUIT_SHORTCUT, filter_commands,
     },
     diagram::{self, AlignKind, DistributeKind, SpacePanState},
     document, document_view,
@@ -83,7 +84,10 @@ actions!(
         NextTab,
         PreviousTab,
         Quit,
-        ShowAbout
+        ShowAbout,
+        FindInDocument,
+        FindNextMatch,
+        FindPreviousMatch
     ]
 );
 
@@ -120,6 +124,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(NEXT_TAB_SHORTCUT, NextTab, None),
         KeyBinding::new(PREVIOUS_TAB_SHORTCUT, PreviousTab, None),
         KeyBinding::new(QUIT_SHORTCUT, Quit, None),
+        KeyBinding::new(FIND_IN_DOCUMENT_SHORTCUT, FindInDocument, None),
+        KeyBinding::new("enter", FindNextMatch, Some("FindBar > ElyInput")),
+        KeyBinding::new("shift-enter", FindPreviousMatch, Some("FindBar > ElyInput")),
     ]);
 }
 
@@ -485,6 +492,15 @@ pub struct RepoticsApp {
     doc_toc_open: bool,
     doc_toc_focus: FocusHandle,
     doc_toc_previous_focus: Option<FocusHandle>,
+    find_open: bool,
+    find_input: Entity<TextInput>,
+    find_previous_focus: Option<FocusHandle>,
+    find_query: String,
+    find_matches: Vec<Range<usize>>,
+    find_current: usize,
+    find_searched: Option<RenderedText>,
+    find_text_subscription: Option<Subscription>,
+    _find_input_subscription: Subscription,
     external_link_confirmation: Option<PendingExternalLink>,
     external_link_focus: FocusHandle,
     root_focus: FocusHandle,
@@ -579,6 +595,23 @@ impl RepoticsApp {
                 }
             },
         );
+        let find_input = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .placeholder("Find in document")
+                .label("Search document")
+        });
+        let find_input_subscription = cx.subscribe(
+            &find_input,
+            |this: &mut RepoticsApp, _, event: &InputEvent, cx| {
+                if *event == InputEvent::Changed && this.find_open {
+                    let query = this.find_input.read(cx).text().to_string();
+                    if query != this.find_query {
+                        this.find_query = query;
+                        this.refresh_find_query(cx);
+                    }
+                }
+            },
+        );
         let palette_focus = cx.focus_handle();
         let quick_open_focus = cx.focus_handle();
         let doc_toc_focus = cx.focus_handle();
@@ -645,6 +678,15 @@ impl RepoticsApp {
             doc_toc_open: false,
             doc_toc_focus,
             doc_toc_previous_focus: None,
+            find_open: false,
+            find_input,
+            find_previous_focus: None,
+            find_query: String::new(),
+            find_matches: Vec::new(),
+            find_current: 0,
+            find_searched: None,
+            find_text_subscription: None,
+            _find_input_subscription: find_input_subscription,
             external_link_confirmation: None,
             external_link_focus,
             root_focus,
@@ -1018,6 +1060,7 @@ impl RepoticsApp {
         self.document_location = None;
         self.active_closable_tab = None;
         self.decision_filter = None;
+        self.reset_find_bar(cx);
         self.doc_toc_open = false;
         self.page = AppPage::Dashboard;
         match project::load_workspace(&path) {
@@ -1422,6 +1465,9 @@ impl RepoticsApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.find_query_focused(window, cx) {
+            return;
+        }
         self.invoke_menu_command(ApplicationCommand::OpenWithEditor, window, cx);
     }
 
@@ -1577,6 +1623,7 @@ impl RepoticsApp {
             | ApplicationCommand::ToggleTheme => true,
             ApplicationCommand::OpenWithEditor => self.current_document_file().is_some(),
             ApplicationCommand::OpenWorkspaceFileWithEditor => self.workspace.is_some(),
+            ApplicationCommand::FindInDocument => self.has_displayed_document(),
             ApplicationCommand::Dashboard => {
                 self.project_dir.is_some() && self.page != AppPage::Dashboard
             }
@@ -1658,6 +1705,7 @@ impl RepoticsApp {
             ApplicationCommand::DoneEditing | ApplicationCommand::EditLayout => {
                 self.toggle_edit_mode(window, cx)
             }
+            ApplicationCommand::FindInDocument => self.open_find_bar(window, cx),
             ApplicationCommand::Linear => self.select_page(AppPage::Linear, window, cx),
             ApplicationCommand::NewIssue => self.open_linear_create_dialog(window, cx),
             ApplicationCommand::NewWindow => self.open_new_window(cx),
@@ -1962,7 +2010,11 @@ impl RepoticsApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.palette_open || self.quick_open_open || self.modal_dialog_open() {
+        if self.palette_open
+            || self.quick_open_open
+            || self.modal_dialog_open()
+            || self.find_query_focused(window, cx)
+        {
             return;
         }
         if !self.is_palette_command_available(command) {
@@ -2059,6 +2111,9 @@ impl RepoticsApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.find_query_focused(window, cx) {
+            return;
+        }
         self.toggle_command_palette(window, cx);
     }
 
@@ -2290,6 +2345,9 @@ impl RepoticsApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.find_query_focused(window, cx) {
+            return;
+        }
         if self.quick_open_open {
             self.close_quick_open(window, cx);
         } else {
@@ -3192,6 +3250,7 @@ impl RepoticsApp {
         if self.doc_toc_open {
             self.close_doc_toc_popup(window, cx);
         }
+        self.reset_find_bar(cx);
         self.edit_mode = false;
         self.dirty.store(false, Ordering::Relaxed);
         self.clear_doc_selection(cx);
@@ -3231,6 +3290,7 @@ impl RepoticsApp {
         }
         self.edit_mode = false;
         self.dirty.store(false, Ordering::Relaxed);
+        self.reset_find_bar(cx);
         self.clear_doc_selection(cx);
         self.active_closable_tab = None;
         self.page = AppPage::Documentation;
@@ -3346,10 +3406,282 @@ impl RepoticsApp {
     }
 
     fn reset_doc_scroll(&mut self, cx: &mut Context<Self>) {
+        self.reset_find_bar(cx);
         self.doc_scroll.set_offset(point(px(0.0), px(0.0)));
         self.reset_doc_text_state(cx);
         self.doc_toc_open = false;
         self.doc_toc_previous_focus = None;
+    }
+
+    fn visible_selected_document(&self) -> Option<SelectedDocument> {
+        let project_markdown = self.project_snapshot.project_markdown_files();
+        self.selected_document
+            .clone()
+            .filter(|document| match document {
+                SelectedDocument::WorkspaceSection(key) => {
+                    self.workspace.as_ref().is_some_and(|workspace| {
+                        workspace.sections.iter().any(|section| &section.key == key)
+                    })
+                }
+                SelectedDocument::WorkspaceAdr(key) => {
+                    self.workspace.as_ref().is_some_and(|workspace| {
+                        workspace
+                            .decisions
+                            .iter()
+                            .any(|decision| &decision.key == key)
+                    })
+                }
+                SelectedDocument::ProjectDocument(path) => project_markdown
+                    .iter()
+                    .any(|file| file.kind == ProjectFileKind::Document && &file.path == path),
+                SelectedDocument::ProjectAdr(path) => project_markdown
+                    .iter()
+                    .any(|file| file.kind == ProjectFileKind::Adr && &file.path == path),
+            })
+    }
+
+    fn has_displayed_document(&self) -> bool {
+        match self.page {
+            AppPage::Documentation => self.visible_selected_document().is_some(),
+            AppPage::ClosableTab => self
+                .active_closable_tab
+                .as_ref()
+                .and_then(|tab| self.selected_document_for_tab(tab))
+                .is_some(),
+            _ => false,
+        }
+    }
+
+    fn find_query_focused(&self, window: &Window, cx: &Context<Self>) -> bool {
+        self.find_input.read(cx).focus().is_focused(window)
+    }
+
+    fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.palette_open
+            || self.quick_open_open
+            || self.modal_dialog_open()
+            || !self.has_displayed_document()
+            || self.current_document_body().is_none()
+        {
+            return;
+        }
+        if self.doc_toc_open {
+            self.close_doc_toc_popup(window, cx);
+        }
+        if self.find_open {
+            self.focus_find_query(window, cx);
+            cx.notify();
+            return;
+        }
+        let selection = self.doc_text_state.read(cx).selected_text();
+        let query = document_view::find_query_from_selection(&selection);
+        self.clear_doc_selection(cx);
+        self.find_open = true;
+        self.find_previous_focus = window.focused(cx);
+        let state_entity = self.doc_text_state.clone();
+        self.find_text_subscription = Some(cx.observe(&state_entity, |this, state, cx| {
+            if !this.find_open {
+                return;
+            }
+            let rendered = state.read(cx).rendered_text();
+            if this.find_searched.as_ref() == Some(&rendered) {
+                return;
+            }
+            this.retarget_find(cx, rendered);
+        }));
+        self.find_query = query.clone();
+        self.find_matches.clear();
+        self.find_current = 0;
+        self.find_searched = None;
+        self.find_input
+            .update(cx, |input, cx| input.set_text(query, cx));
+        self.refresh_find_query(cx);
+        self.focus_find_query(window, cx);
+        cx.notify();
+    }
+
+    fn close_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.find_open {
+            return;
+        }
+        let previous = self.find_previous_focus.take();
+        self.reset_find_bar(cx);
+        match previous {
+            Some(previous) => window.focus(&previous, cx),
+            None => window.focus(&self.root_focus, cx),
+        }
+        cx.notify();
+    }
+
+    fn reset_find_bar(&mut self, cx: &mut Context<Self>) {
+        if !self.find_open
+            && self.find_query.is_empty()
+            && self.find_matches.is_empty()
+            && self.find_text_subscription.is_none()
+        {
+            return;
+        }
+        let clear_input = !self.find_input.read(cx).text().is_empty();
+        self.find_open = false;
+        self.find_text_subscription = None;
+        self.find_previous_focus = None;
+        self.find_query.clear();
+        self.find_matches.clear();
+        self.find_current = 0;
+        self.find_searched = None;
+        if clear_input {
+            self.find_input
+                .update(cx, |input, cx| input.set_text("", cx));
+        }
+        self.doc_text_state
+            .update(cx, |state, cx| state.clear_range_highlights(cx));
+    }
+
+    fn focus_find_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_find_query_in_place(window, cx);
+        self.find_input.update(cx, |input, cx| {
+            let len = input.text().len();
+            input.select(0..len, cx);
+        });
+    }
+
+    fn focus_find_query_in_place(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let focus = self.find_input.read(cx).focus().clone();
+        window.focus(&focus, cx);
+    }
+
+    fn refresh_find_query(&mut self, cx: &mut Context<Self>) {
+        let rendered = self.doc_text_state.read(cx).rendered_text();
+        let matches = if self.find_query.is_empty() {
+            Vec::new()
+        } else {
+            document_view::find_matches(rendered.as_str(), &self.find_query)
+        };
+        let reveal = matches.first().cloned();
+        self.apply_find(cx, rendered, matches, 0, reveal);
+    }
+
+    fn retarget_find(&mut self, cx: &mut Context<Self>, rendered: RenderedText) {
+        let matches = if self.find_query.is_empty() {
+            Vec::new()
+        } else {
+            document_view::find_matches(rendered.as_str(), &self.find_query)
+        };
+        let old = self.find_matches.get(self.find_current).cloned();
+        let (current, reveal) = document_view::find_current_after_change(old.as_ref(), &matches);
+        self.apply_find(cx, rendered, matches, current, reveal);
+    }
+
+    fn apply_find(
+        &mut self,
+        cx: &mut Context<Self>,
+        rendered: RenderedText,
+        matches: Vec<Range<usize>>,
+        current: usize,
+        reveal: Option<Range<usize>>,
+    ) {
+        self.find_matches = matches;
+        self.find_current = current;
+        self.find_searched = Some(rendered);
+        self.paint_find(cx, reveal);
+        cx.notify();
+    }
+
+    fn paint_find(&mut self, cx: &mut Context<Self>, reveal: Option<Range<usize>>) {
+        let colors = cx.theme().colors.clone();
+        let subtle = colors.warning_subtle;
+        let mut current_background = colors.warning;
+        current_background.a = 0.45;
+        let mut highlights: Vec<RangeHighlight> = self
+            .find_matches
+            .iter()
+            .map(|range| RangeHighlight::new(range.clone(), subtle))
+            .collect();
+        if let Some(range) = self.find_matches.get(self.find_current) {
+            highlights.push(RangeHighlight::new(range.clone(), current_background));
+        }
+        self.doc_text_state.update(cx, |state, cx| {
+            if highlights.is_empty() {
+                state.clear_range_highlights(cx);
+            } else {
+                let _ = state.set_range_highlights(highlights, cx);
+            }
+            if let Some(range) = reveal {
+                let _ = state.reveal_range(range, cx);
+            }
+        });
+    }
+
+    fn step_find_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if !self.find_open || self.find_matches.is_empty() {
+            return;
+        }
+        let count = self.find_matches.len();
+        let current = if forward {
+            (self.find_current + 1) % count
+        } else {
+            (self.find_current + count - 1) % count
+        };
+        self.find_current = current;
+        let range = self.find_matches[current].clone();
+        self.paint_find(cx, Some(range));
+        cx.notify();
+    }
+
+    fn find_in_document_action(
+        &mut self,
+        _: &FindInDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_find_bar(window, cx);
+    }
+
+    fn find_next_action(
+        &mut self,
+        _: &FindNextMatch,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        self.step_find_match(true, cx);
+    }
+
+    fn find_previous_action(
+        &mut self,
+        _: &FindPreviousMatch,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.stop_propagation();
+        self.step_find_match(false, cx);
+    }
+
+    fn find_bar_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.find_open
+            && event.keystroke.key == "escape"
+            && !event.keystroke.modifiers.modified()
+        {
+            cx.stop_propagation();
+            self.close_find_bar(window, cx);
+        }
+    }
+
+    fn cleanup_hidden_find_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.find_open {
+            return;
+        }
+        if self.find_input.read(cx).focus().is_focused(window) {
+            let root = self.root_focus.clone();
+            window.on_next_frame(move |window, cx| {
+                root.focus(window, cx);
+            });
+        }
     }
 
     fn clear_selection_on_escape(
@@ -3359,6 +3691,9 @@ impl RepoticsApp {
         cx: &mut Context<Self>,
     ) {
         if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+            if self.find_open {
+                self.reset_find_bar(cx);
+            }
             self.doc_text_state
                 .update(cx, |state, cx| state.clear_selection(cx));
             TextSelection::clear(window, cx);
@@ -4014,6 +4349,7 @@ impl RepoticsApp {
         }
         self.prune_recent_documents();
         if was_active {
+            self.reset_find_bar(cx);
             self.clear_doc_selection(cx);
             self.active_closable_tab = None;
             self.page = if self.has_reader_documents() {
@@ -4054,6 +4390,14 @@ impl RepoticsApp {
                 cx,
             );
             return;
+        }
+        let same_active = self.page == AppPage::ClosableTab
+            && self
+                .active_closable_tab
+                .as_ref()
+                .is_some_and(|active| active.same_target(&target));
+        if !same_active {
+            self.reset_find_bar(cx);
         }
         if self.doc_toc_open {
             self.close_doc_toc_popup(window, cx);
@@ -4206,6 +4550,7 @@ impl RepoticsApp {
             if self.doc_toc_open {
                 self.close_doc_toc_popup(window, cx);
             }
+            self.reset_find_bar(cx);
             self.clear_doc_selection(cx);
             self.active_closable_tab = None;
             if let Some(selected) = self.selected_document_for_tab(target) {
@@ -5822,6 +6167,87 @@ impl RepoticsApp {
             .into_any_element()
     }
 
+    fn find_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let (colors, small_text_size) = {
+            let theme = cx.theme();
+            (theme.colors.clone(), theme.text_size(TextSize::Sm))
+        };
+        let count = if self.find_query.is_empty() {
+            None
+        } else if self.find_matches.is_empty() {
+            Some("No results".to_string())
+        } else {
+            let current = self.find_current.min(self.find_matches.len() - 1) + 1;
+            Some(format!("{current} of {}", self.find_matches.len()))
+        };
+        let has_matches = !self.find_matches.is_empty();
+        div()
+            .id("find-bar")
+            .key_context("FindBar")
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_2()
+            .px(px(32.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(colors.border)
+            .capture_key_down(cx.listener(Self::find_bar_key_down))
+            .on_action(cx.listener(Self::find_next_action))
+            .on_action(cx.listener(Self::find_previous_action))
+            .child(
+                div().w(px(280.0)).child(
+                    Input::new(&self.find_input)
+                        .size(ControlSize::Sm)
+                        .clearable()
+                        .prefix(
+                            Icon::new(IconName::Search)
+                                .size(IconSize::Sm)
+                                .color(colors.fg_subtle),
+                        ),
+                ),
+            )
+            .when_some(count, |bar, count| {
+                bar.child(
+                    div()
+                        .flex_none()
+                        .text_size(small_text_size)
+                        .text_color(colors.fg_muted)
+                        .child(count),
+                )
+            })
+            .child(
+                IconButton::new("find-previous", IconName::ChevronUp)
+                    .variant(ButtonVariant::Ghost)
+                    .size(ControlSize::Sm)
+                    .tooltip("Previous match")
+                    .disabled(!has_matches)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.step_find_match(false, cx);
+                        this.focus_find_query_in_place(window, cx);
+                    })),
+            )
+            .child(
+                IconButton::new("find-next", IconName::ChevronDown)
+                    .variant(ButtonVariant::Ghost)
+                    .size(ControlSize::Sm)
+                    .tooltip("Next match")
+                    .disabled(!has_matches)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.step_find_match(true, cx);
+                        this.focus_find_query_in_place(window, cx);
+                    })),
+            )
+            .child(
+                IconButton::new("find-close", IconName::X)
+                    .variant(ButtonVariant::Ghost)
+                    .size(ControlSize::Sm)
+                    .tooltip("Close find bar")
+                    .on_click(cx.listener(|this, _, window, cx| this.close_find_bar(window, cx))),
+            )
+            .into_any_element()
+    }
+
     fn document_pane(
         &self,
         window: &mut Window,
@@ -6232,6 +6658,7 @@ impl RepoticsApp {
             body_area
         };
 
+        let find_bar = self.find_open.then(|| self.find_bar(cx));
         let main = div()
             .flex_1()
             .min_w_0()
@@ -6241,6 +6668,7 @@ impl RepoticsApp {
             .bg(colors.bg)
             .on_key_down(cx.listener(Self::clear_selection_on_escape))
             .child(header)
+            .when_some(find_bar, |column, bar| column.child(bar))
             .child(body_area);
 
         let right_rail = (wide && toc_available).then(|| {
@@ -6317,23 +6745,7 @@ impl RepoticsApp {
             .workspace
             .as_ref()
             .map(|workspace| workspace_file_label(project_dir, &workspace.path));
-        let selected_document = self
-            .selected_document
-            .clone()
-            .filter(|document| match document {
-                SelectedDocument::WorkspaceSection(key) => {
-                    workspace_sections.iter().any(|section| &section.key == key)
-                }
-                SelectedDocument::WorkspaceAdr(key) => {
-                    workspace_adrs.iter().any(|decision| &decision.key == key)
-                }
-                SelectedDocument::ProjectDocument(path) => project_markdown
-                    .iter()
-                    .any(|file| file.kind == ProjectFileKind::Document && &file.path == path),
-                SelectedDocument::ProjectAdr(path) => project_markdown
-                    .iter()
-                    .any(|file| file.kind == ProjectFileKind::Adr && &file.path == path),
-            });
+        let selected_document = self.visible_selected_document();
         let location = match &selected_document {
             Some(SelectedDocument::WorkspaceSection(_)) => match workspace_label.clone() {
                 Some(label) => DocumentLocation::WorkspaceFile(label),
@@ -7992,6 +8404,7 @@ impl RepoticsApp {
             .on_action(cx.listener(Self::new_window_action))
             .on_action(cx.listener(Self::open_directory_action))
             .on_action(cx.listener(Self::open_with_editor_action))
+            .on_action(cx.listener(Self::find_in_document_action))
             .on_action(cx.listener(Self::open_recent_project_action))
             .on_action(cx.listener(Self::open_recent_workspace_action))
             .on_action(cx.listener(Self::toggle_command_palette_action))
@@ -11165,6 +11578,7 @@ impl RepoticsApp {
 
 impl Render for RepoticsApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.cleanup_hidden_find_focus(window, cx);
         self.reconcile_external_link_confirmation(window, cx);
         if let Some(error) = self.startup_error.clone() {
             let content = div()

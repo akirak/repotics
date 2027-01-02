@@ -87,6 +87,14 @@ _Avoid_: document tab, pinned tab, closable document tab
 The title area above a rendered document in the Documentation page and in a **Closable tab**: a chip for a documentation section (`workspace:` followed by its **Workspace file** basename), a workspace ADR (its documentation scope) or a **Project ADR**; metadata badges; the document title; and the document controls on the right, including the *Open with editor* icon button on both surfaces and the *Open in tab* icon button in Documentation. A **Project document** shows no chip.
 _Avoid_: doc header, document title bar, document type label
 
+**Find bar**:
+The bar below a rendered document's **Document header** that *Find in document* opens to search the text the document body renders. It highlights every **Match** with the current one distinct, shows the match count, moves between matches with wrap-around, and closes on Escape or when the displayed document, **Closable tab** or page changes.
+_Avoid_: in-page search, search bar, find widget
+
+**Match**:
+One case-insensitive occurrence of the **Find bar**'s query in the text the displayed document body renders. The **Find bar** highlights every **Match** and scrolls the current one into view.
+_Avoid_: hit, occurrence, search result
+
 **Sticky entry**:
 A **Recently visited** row for a document that is in a **Closable tab**. It is recorded once when the document enters a tab, appears highlighted above the ordinary rows in closable-tab order, never moves or duplicates on later visits, opens its **Closable tab** when selected, and returns to its ordinary place in the history when the tab closes.
 _Avoid_: pinned entry, pinned history entry
@@ -110,7 +118,7 @@ _Avoid_: recent workspace (that is the model), recent file
 The **Menu bar**'s menu for file and layout editing: *Open with editor*, *Undo*, *Redo*, *Edit layout*, *Done editing*, *Calculate layout*, the *Align* submenu, the *Distribute* submenu and the *Linear* submenu (*New issue (Linear)*).
 
 **View menu**:
-The **Menu bar**'s menu for reader pages and tools: *Dashboard*, *C4*, *Documentation*, *Workspace ADRs*, *Toggle theme* and *Command palette*.
+The **Menu bar**'s menu for reader pages and tools: *Dashboard*, *C4*, *Documentation*, *Workspace ADRs*, *Find in document*, *Toggle theme* and *Command palette*.
 
 **Help menu**:
 The Linux **Menu bar**'s menu holding *About*. macOS puts *About* in the **Application menu** and has no Help menu.
