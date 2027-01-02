@@ -15,14 +15,14 @@ use ely_gpui_component::{
     buttons::{Button, ButtonVariant, IconButton},
     data_display::{Badge, Tone},
     documents::Diagram,
-    feedback::{EmptyState, ErrorView, Toast, ToastViewport, Toaster},
+    feedback::{ConfirmationCard, EmptyState, ErrorView, Toast, ToastViewport, Toaster},
     forms::{Checkbox, Choice, Down, Enter, Input, InputEvent, Select, TextInput, Up},
     layout::{Accordion, AccordionItem, ScrollArea, SplitPane},
     lists::{ListItem, TreeNode, TreeSelect},
     overlays::Dialog,
     primitives::{
         Backdrop, Divider, FocusRing, FocusScope, Icon, IconName, Image as ElyImage, Severity,
-        Tooltip,
+        Tooltip, raise,
     },
     theme::{
         ActiveTheme, ControlSize, Elevation, IconSize, Mode, Radius, TextSize, Theme as ElyTheme,
@@ -33,11 +33,11 @@ use ferrum_flow::FlowCanvas;
 #[cfg(not(target_os = "macos"))]
 use gpui::WeakEntity;
 use gpui::{
-    Action, AnyElement, App, AppContext as _, Axis, Bounds, Context, Entity, FocusHandle,
-    FontWeight, IntoElement, KeyBinding, KeyDownEvent, KeyUpEvent, Menu, MenuItem, MouseButton,
-    ObjectFit, ParentElement, PathPromptOptions, Render, Role, SharedString, Size, Styled,
-    Subscription, SystemMenuType, TitlebarOptions, Window, WindowBounds, WindowOptions, actions,
-    div, point, prelude::*, px, size,
+    Action, Anchor, AnyElement, App, AppContext as _, Axis, Bounds, Context, Entity, EntityId,
+    FocusHandle, FontWeight, IntoElement, KeyBinding, KeyDownEvent, KeyUpEvent, Menu, MenuItem,
+    MouseButton, ObjectFit, ParentElement, PathPromptOptions, Pixels, Point, Render, Role,
+    SharedString, Size, Styled, Subscription, SystemMenuType, TitlebarOptions, Window,
+    WindowBounds, WindowOptions, actions, anchored, div, point, prelude::*, px, size,
 };
 use gpui_kit::base::{
     MarkdownExtensions, SelectionFormat, TextSelection, TextSelectionLayer, TextView, TextViewState,
@@ -406,6 +406,18 @@ enum LinearMutation {
     },
 }
 
+struct PendingExternalLink {
+    url: String,
+    anchor: Point<Pixels>,
+    viewport: Size<Pixels>,
+    scroll_offset: Point<Pixels>,
+    page: AppPage,
+    selected_document: Option<SelectedDocument>,
+    active_closable_tab: Option<VisitedDocument>,
+    text_state: EntityId,
+    previous_focus: Option<FocusHandle>,
+}
+
 struct LinearIssueDialog {
     mode: LinearDialogMode,
     title_input: Entity<TextInput>,
@@ -473,6 +485,8 @@ pub struct RepoticsApp {
     doc_toc_open: bool,
     doc_toc_focus: FocusHandle,
     doc_toc_previous_focus: Option<FocusHandle>,
+    external_link_confirmation: Option<PendingExternalLink>,
+    external_link_focus: FocusHandle,
     root_focus: FocusHandle,
     palette_open: bool,
     palette_input: Entity<TextInput>,
@@ -568,6 +582,7 @@ impl RepoticsApp {
         let palette_focus = cx.focus_handle();
         let quick_open_focus = cx.focus_handle();
         let doc_toc_focus = cx.focus_handle();
+        let external_link_focus = cx.focus_handle();
         let root_focus = cx.focus_handle();
         let dark = options.dark || cx.theme().is_dark();
         let editor = options.editor.clone();
@@ -630,6 +645,8 @@ impl RepoticsApp {
             doc_toc_open: false,
             doc_toc_focus,
             doc_toc_previous_focus: None,
+            external_link_confirmation: None,
+            external_link_focus,
             root_focus,
             palette_open: false,
             palette_input,
@@ -1437,7 +1454,7 @@ impl RepoticsApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.about_open || self.overview_open || self.linear_modal_open() {
+        if self.modal_dialog_open() {
             return;
         }
         self.close_overlays(window, cx);
@@ -1451,7 +1468,7 @@ impl RepoticsApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.about_open || self.overview_open || self.linear_modal_open() {
+        if self.modal_dialog_open() {
             return;
         }
         self.close_overlays(window, cx);
@@ -1611,7 +1628,7 @@ impl RepoticsApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.about_open || self.overview_open || self.linear_modal_open() {
+        if self.modal_dialog_open() {
             return;
         }
         match command {
@@ -1904,11 +1921,7 @@ impl RepoticsApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.about_open
-            || self.overview_open
-            || self.linear_modal_open()
-            || !self.is_application_command_available(command)
-        {
+        if self.modal_dialog_open() || !self.is_application_command_available(command) {
             return;
         }
         self.close_overlays(window, cx);
@@ -1949,12 +1962,7 @@ impl RepoticsApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.palette_open
-            || self.quick_open_open
-            || self.about_open
-            || self.overview_open
-            || self.linear_modal_open()
-        {
+        if self.palette_open || self.quick_open_open || self.modal_dialog_open() {
             return;
         }
         if !self.is_palette_command_available(command) {
@@ -1992,7 +2000,7 @@ impl RepoticsApp {
     }
 
     fn open_about_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.about_open || self.overview_open || self.linear_modal_open() {
+        if self.modal_dialog_open() {
             return;
         }
         self.close_overlays(window, cx);
@@ -2002,7 +2010,7 @@ impl RepoticsApp {
     }
 
     fn open_overview_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.about_open || self.overview_open || self.linear_modal_open() {
+        if self.modal_dialog_open() {
             return;
         }
         self.close_overlays(window, cx);
@@ -2012,7 +2020,7 @@ impl RepoticsApp {
     }
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.about_open || self.overview_open || self.linear_modal_open() {
+        if self.modal_dialog_open() {
             return;
         }
         if self.quick_open_open {
@@ -2055,7 +2063,7 @@ impl RepoticsApp {
     }
 
     fn toggle_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.about_open || self.overview_open || self.linear_modal_open() {
+        if self.modal_dialog_open() {
             return;
         }
         if self.palette_open {
@@ -2290,11 +2298,7 @@ impl RepoticsApp {
     }
 
     fn open_quick_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.about_open
-            || self.overview_open
-            || self.linear_modal_open()
-            || self.project_dir.is_none()
-        {
+        if self.modal_dialog_open() || self.project_dir.is_none() {
             return;
         }
         if self.palette_open {
@@ -2808,6 +2812,135 @@ impl RepoticsApp {
                 .variant(ButtonVariant::Primary)
                 .on_click(move |_, window, cx| close(window, cx))
         })
+        .into_any_element()
+    }
+
+    fn external_link_confirmation_overlay(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(pending) = self.external_link_confirmation.as_ref() else {
+            return div().into_any_element();
+        };
+        let viewport = window.viewport_size();
+        let margin = px(8.0);
+        let gap = px(8.0);
+        let theme = cx.theme();
+        let popup_width = external_link_popup_width(
+            viewport.width,
+            theme.dialog_width().to_pixels(window.rem_size()),
+            margin,
+        );
+        let popup_x = external_link_popup_x(pending.anchor.x, viewport.width, popup_width, margin);
+        let anchor = pending.anchor;
+        let url = pending.url.clone();
+        let view = cx.weak_entity();
+
+        let cancel_view = view.clone();
+        let confirm_view = view;
+        let card = ConfirmationCard::new("external-link-confirmation-card", "Open external link?")
+            .body(url)
+            .confirm("Open link")
+            .on_cancel(move |window, cx| {
+                let _ = cancel_view.update(cx, |this, cx| {
+                    this.close_external_link_confirmation(window, cx);
+                    cx.notify();
+                });
+            })
+            .on_confirm(move |window, cx| {
+                let _ = confirm_view.update(cx, |this, cx| {
+                    if let Some(pending) = this.close_external_link_confirmation(window, cx) {
+                        cx.open_url(&pending.url);
+                    }
+                    cx.notify();
+                });
+            });
+
+        let max_height = (viewport.height - margin * 2.0).max(px(0.0));
+        let scrolling_card = div()
+            .id("external-link-confirmation-card-scroll")
+            .flex()
+            .flex_col()
+            .w(popup_width)
+            .min_w_0()
+            .max_h(max_height)
+            .overflow_y_scroll()
+            .child(card);
+        let card_frame = div()
+            .w(popup_width)
+            .rounded(theme.radius(Radius::Lg))
+            .shadow(theme.elevation(Elevation::Floating))
+            .child(scrolling_card);
+        let popup = div()
+            .id("external-link-confirmation-popup")
+            .role(Role::Dialog)
+            .aria_label("Open external link?")
+            .occlude()
+            .w(popup_width)
+            .py(gap)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && !event.keystroke.modifiers.modified() {
+                    cx.stop_propagation();
+                    this.close_external_link_confirmation(window, cx);
+                    cx.notify();
+                }
+            }))
+            .child(
+                FocusScope::new(&self.external_link_focus)
+                    .trap()
+                    .child(card_frame),
+            );
+        let positioned = anchored()
+            .position(point(popup_x, anchor.y))
+            .anchor(Anchor::TopLeft)
+            .child(popup);
+        let scrim = div()
+            .id("external-link-confirmation-scrim")
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .block_mouse_except_scroll()
+            .on_any_mouse_down(|_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.close_external_link_confirmation(window, cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.close_external_link_confirmation(window, cx);
+                    cx.notify();
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.close_external_link_confirmation(window, cx);
+                    cx.notify();
+                }),
+            );
+        let layer = div()
+            .relative()
+            .w(viewport.width)
+            .h(viewport.height)
+            .child(scrim)
+            .child(positioned);
+        raise(
+            "external-link-confirmation-layer",
+            anchored().position(Point::default()).child(layer),
+        )
+        .with_priority(1)
         .into_any_element()
     }
 
@@ -4672,16 +4805,99 @@ impl RepoticsApp {
         cx.notify();
     }
 
+    fn external_link_modal_open(&self) -> bool {
+        self.external_link_confirmation.is_some()
+    }
+
+    fn prompt_external_link(
+        &mut self,
+        url: String,
+        anchor: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous_focus = match self.external_link_confirmation.take() {
+            Some(pending) => pending.previous_focus,
+            None => window.focused(cx),
+        };
+        self.external_link_confirmation = Some(PendingExternalLink {
+            url,
+            anchor,
+            viewport: window.viewport_size(),
+            scroll_offset: self.doc_scroll.offset(),
+            page: self.page,
+            selected_document: self.selected_document.clone(),
+            active_closable_tab: self.active_closable_tab.clone(),
+            text_state: self.doc_text_state.entity_id(),
+            previous_focus,
+        });
+        window.focus(&self.external_link_focus, cx);
+        self.schedule_external_link_initial_focus(window, cx);
+        cx.notify();
+    }
+
+    fn schedule_external_link_initial_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        window.on_next_frame(move |window, _cx| {
+            let view = view.clone();
+            window.on_next_frame(move |window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    if this.external_link_confirmation.is_some()
+                        && this.external_link_focus.is_focused(window)
+                    {
+                        window.focus_next(cx);
+                    }
+                });
+            });
+        });
+    }
+
+    fn close_external_link_confirmation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PendingExternalLink> {
+        let pending = self.external_link_confirmation.take()?;
+        if let Some(previous) = pending.previous_focus.as_ref() {
+            window.focus(previous, cx);
+        } else {
+            window.focus(&self.root_focus, cx);
+        }
+        Some(pending)
+    }
+
+    fn reconcile_external_link_confirmation(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let stale = self
+            .external_link_confirmation
+            .as_ref()
+            .is_some_and(|pending| {
+                pending.viewport != window.viewport_size()
+                    || pending.scroll_offset != self.doc_scroll.offset()
+                    || pending.page != self.page
+                    || pending.selected_document != self.selected_document
+                    || pending.active_closable_tab != self.active_closable_tab
+                    || pending.text_state != self.doc_text_state.entity_id()
+            });
+        if stale {
+            self.close_external_link_confirmation(window, cx);
+        }
+    }
+
     fn open_markdown_link(
         &mut self,
         url: &str,
+        anchor: Point<Pixels>,
         source_file: Option<PathBuf>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let url = url.trim();
-        if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
-            cx.open_url(url);
+        if is_external_document_link(url) {
+            self.prompt_external_link(url.to_string(), anchor, window, cx);
             return;
         }
         let (target, fragment) = match url.split_once('#') {
@@ -5914,10 +6130,11 @@ impl RepoticsApp {
             .shared_code_block_highlighter(self.doc_code_highlighter.clone())
             .code_block_actions(document_view::code_block_actions)
             .image_source(move |uri| document_view::image_source(uri, &image_base))
-            .on_link_click(move |url, _event, window, cx| {
+            .on_link_click(move |url, event, window, cx| {
+                let anchor = event.position();
                 let source = source_for_link.clone();
                 let _ = link_app.update(cx, |this, cx| {
-                    this.open_markdown_link(url.as_ref(), source, window, cx);
+                    this.open_markdown_link(url.as_ref(), anchor, source, window, cx);
                 });
             })
             .on_reveal(move |line, _window, _cx| {
@@ -7554,6 +7771,25 @@ fn file_url(path: &Path) -> String {
     url
 }
 
+fn is_external_document_link(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:")
+}
+
+fn external_link_popup_width(viewport_width: Pixels, preferred: Pixels, margin: Pixels) -> Pixels {
+    let available = (viewport_width - margin * 2.0).max(px(0.0));
+    preferred.min(available)
+}
+
+fn external_link_popup_x(
+    anchor_x: Pixels,
+    viewport_width: Pixels,
+    popup_width: Pixels,
+    margin: Pixels,
+) -> Pixels {
+    let max_x = (viewport_width - popup_width - margin).max(margin);
+    anchor_x.clamp(margin, max_x)
+}
+
 fn image_view_page(
     view: &ResolvedView,
     image: crate::model::ImageContent,
@@ -7711,8 +7947,7 @@ impl RepoticsApp {
         if self.canvas.is_some()
             && !self.palette_open
             && !self.quick_open_open
-            && !self.about_open
-            && !self.overview_open
+            && !self.modal_dialog_open()
             && event.keystroke.key == "space"
             && !event.keystroke.modifiers.modified()
             && !self.space_pan.is_space_held()
@@ -7793,6 +8028,9 @@ impl RepoticsApp {
             .when(self.linear_dialog.is_some(), |frame| {
                 frame.child(self.linear_issue_dialog_overlay(cx))
             })
+            .when(self.external_link_confirmation.is_some(), |frame| {
+                frame.child(self.external_link_confirmation_overlay(window, cx))
+            })
             .child(ToastViewport::new("toasts", &self.toaster))
             .into_any_element()
     }
@@ -7816,6 +8054,13 @@ impl RepoticsApp {
         self.linear_configuration_open
             || self.linear_dialog.is_some()
             || self.linear_switch.is_some()
+    }
+
+    fn modal_dialog_open(&self) -> bool {
+        self.about_open
+            || self.overview_open
+            || self.linear_modal_open()
+            || self.external_link_modal_open()
     }
 
     fn open_linear_configuration_dialog(&mut self, cx: &mut Context<Self>) {
@@ -10920,6 +11165,7 @@ impl RepoticsApp {
 
 impl Render for RepoticsApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.reconcile_external_link_confirmation(window, cx);
         if let Some(error) = self.startup_error.clone() {
             let content = div()
                 .size_full()
@@ -11593,5 +11839,41 @@ mod tests {
         assert_eq!(entry.in_flight, Some(9));
         entry.cancel_in_flight(8);
         assert_eq!(entry.in_flight, Some(9));
+    }
+
+    #[test]
+    fn external_document_links_require_confirmation_only_for_browser_schemes() {
+        assert!(is_external_document_link("http://example.com"));
+        assert!(is_external_document_link(
+            "https://example.com/docs?q=1#top"
+        ));
+        assert!(is_external_document_link("mailto:reader@example.com"));
+        assert!(!is_external_document_link("docs/guide.md"));
+        assert!(!is_external_document_link("#heading"));
+        assert!(!is_external_document_link("file:///tmp/guide.md"));
+    }
+
+    #[test]
+    fn external_link_popup_clamps_to_the_viewport() {
+        assert_eq!(
+            external_link_popup_width(px(1000.0), px(440.0), px(8.0)),
+            px(440.0)
+        );
+        assert_eq!(
+            external_link_popup_width(px(300.0), px(440.0), px(8.0)),
+            px(284.0)
+        );
+        assert_eq!(
+            external_link_popup_x(px(500.0), px(1000.0), px(440.0), px(8.0)),
+            px(500.0)
+        );
+        assert_eq!(
+            external_link_popup_x(px(950.0), px(1000.0), px(440.0), px(8.0)),
+            px(552.0)
+        );
+        assert_eq!(
+            external_link_popup_x(px(2.0), px(1000.0), px(440.0), px(8.0)),
+            px(8.0)
+        );
     }
 }
