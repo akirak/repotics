@@ -393,6 +393,7 @@ enum LinearDialogMode {
         projects: Vec<(String, String)>,
         metadata: LinearMetadata,
     },
+    CreateLoading,
 }
 
 enum LinearMutation {
@@ -7998,7 +7999,32 @@ impl RepoticsApp {
                 log::warn!("Could not update Linear project names: {error:#}");
             }
         }
-        self.linear_metadata = LinearLoad::Loaded(metadata);
+        self.linear_metadata = LinearLoad::Loaded(metadata.clone());
+        if self
+            .linear_dialog
+            .as_ref()
+            .is_some_and(|dialog| matches!(dialog.mode, LinearDialogMode::CreateLoading))
+        {
+            let (projects, selected_project, selected_team, selected_state) =
+                self.linear_create_defaults(&metadata);
+            if let Some(dialog) = self.linear_dialog.as_mut() {
+                dialog.mode = LinearDialogMode::Create { projects, metadata };
+                dialog.selected_project = selected_project.clone();
+                dialog.selected_team = selected_team.clone();
+                dialog.selected_state = selected_state.clone();
+                dialog.selected_assignee = None;
+                dialog.selected_priority = 0;
+                dialog.initial = LinearFormSnapshot {
+                    title: String::new(),
+                    description: String::new(),
+                    project: selected_project,
+                    team: selected_team,
+                    state: selected_state,
+                    assignee: None,
+                    priority: 0,
+                };
+            }
+        }
     }
 
     fn expire_linear_session(&mut self, message: Option<String>, cx: &mut Context<Self>) {
@@ -8772,23 +8798,16 @@ impl RepoticsApp {
         cx.notify();
     }
 
-    fn open_linear_create_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(metadata) = self.linear_metadata_loaded().cloned() else {
-            if self.linear_connection.is_some() {
-                self.start_linear_metadata_refresh(cx);
-            }
-            self.notify(
-                "Wait for the Linear workspace data to load before creating an issue.",
-                Severity::Warning,
-                cx,
-            );
-            cx.notify();
-            return;
-        };
+    fn linear_create_defaults(
+        &self,
+        metadata: &LinearMetadata,
+    ) -> (
+        Vec<(String, String)>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    ) {
         let associations = self.linear_associations_for_current();
-        if associations.is_empty() {
-            return;
-        }
         let projects: Vec<(String, String)> = associations
             .into_iter()
             .map(|association| (association.project_id, association.name))
@@ -8812,6 +8831,17 @@ impl RepoticsApp {
             .and_then(|team_id| metadata.team(team_id))
             .and_then(|team| default_state(&team.states))
             .map(|state| state.id);
+        (projects, selected_project, selected_team, selected_state)
+    }
+
+    fn open_linear_create_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.linear_connection.is_none() || self.linear_associations_for_current().is_empty() {
+            return;
+        }
+        let metadata = self.linear_metadata_loaded().cloned();
+        if metadata.is_none() {
+            self.start_linear_metadata_refresh(cx);
+        }
         let title_input = cx.new(|cx| {
             TextInput::new(window, cx)
                 .placeholder("Issue title")
@@ -8847,6 +8877,19 @@ impl RepoticsApp {
                 },
             ),
         ];
+        let (mode, selected_project, selected_team, selected_state) = match metadata {
+            Some(metadata) => {
+                let (projects, selected_project, selected_team, selected_state) =
+                    self.linear_create_defaults(&metadata);
+                (
+                    LinearDialogMode::Create { projects, metadata },
+                    selected_project,
+                    selected_team,
+                    selected_state,
+                )
+            }
+            None => (LinearDialogMode::CreateLoading, None, None, None),
+        };
         let initial = LinearFormSnapshot {
             title: String::new(),
             description: String::new(),
@@ -8858,7 +8901,7 @@ impl RepoticsApp {
         };
         self.linear_dialog_generation = self.linear_dialog_generation.wrapping_add(1);
         self.linear_dialog = Some(LinearIssueDialog {
-            mode: LinearDialogMode::Create { projects, metadata },
+            mode,
             title_input,
             description_input,
             selected_project,
@@ -9208,6 +9251,7 @@ impl RepoticsApp {
                     },
                 }
             }
+            LinearDialogMode::CreateLoading => return,
         };
         let Some(credentials) = self.linear_connection.clone() else {
             return;
@@ -10349,7 +10393,7 @@ impl RepoticsApp {
                     "Save",
                 )
             }
-            LinearDialogMode::Create { .. } => (
+            LinearDialogMode::Create { .. } | LinearDialogMode::CreateLoading => (
                 "New issue".to_string(),
                 "Create in an associated Linear project".to_string(),
                 "Create",
@@ -10364,8 +10408,11 @@ impl RepoticsApp {
                 LinearDialogMode::Create { .. } => {
                     dialog.selected_project.is_some() && dialog.selected_team.is_some()
                 }
+                LinearDialogMode::CreateLoading => false,
             };
         let saving = dialog.saving;
+        let create_metadata_failed = matches!(dialog.mode, LinearDialogMode::CreateLoading)
+            && matches!(self.linear_metadata, LinearLoad::Failed(_));
         let form = self.linear_issue_form_body(dialog, cx);
         let close_view = view.clone();
         let action_view = view.clone();
@@ -10380,31 +10427,48 @@ impl RepoticsApp {
         .child(form)
         .action(move |_close| {
             let cancel_view = action_view.clone();
-            let submit_view = action_view.clone();
-            div()
-                .flex()
-                .gap_2()
-                .child(
-                    Button::new("linear-issue-cancel", "Cancel")
-                        .disabled(saving)
-                        .on_click(move |_, _window, cx| {
-                            let _ = cancel_view.update(cx, |this, cx| {
-                                this.request_close_linear_dialog(cx);
-                            });
-                        }),
-                )
-                .child(
-                    Button::new("linear-issue-submit", submit_label)
-                        .variant(ButtonVariant::Primary)
-                        .disabled(!can_submit)
-                        .loading(saving)
-                        .on_click(move |_, _window, cx| {
-                            let _ = submit_view.update(cx, |this, cx| {
-                                this.save_linear_dialog(cx);
-                            });
-                        }),
-                )
-                .into_any_element()
+            let cancel_button = Button::new("linear-issue-cancel", "Cancel")
+                .disabled(saving)
+                .on_click(move |_, _window, cx| {
+                    let _ = cancel_view.update(cx, |this, cx| {
+                        this.request_close_linear_dialog(cx);
+                    });
+                });
+            if create_metadata_failed {
+                let retry_view = action_view;
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(cancel_button)
+                    .child(
+                        Button::new("linear-create-retry", "Retry")
+                            .variant(ButtonVariant::Primary)
+                            .on_click(move |_, _window, cx| {
+                                let _ = retry_view.update(cx, |this, cx| {
+                                    this.start_linear_metadata_refresh(cx);
+                                });
+                            }),
+                    )
+                    .into_any_element()
+            } else {
+                let submit_view = action_view;
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(cancel_button)
+                    .child(
+                        Button::new("linear-issue-submit", submit_label)
+                            .variant(ButtonVariant::Primary)
+                            .disabled(!can_submit)
+                            .loading(saving)
+                            .on_click(move |_, _window, cx| {
+                                let _ = submit_view.update(cx, |this, cx| {
+                                    this.save_linear_dialog(cx);
+                                });
+                            }),
+                    )
+                    .into_any_element()
+            }
         })
         .into_any_element()
     }
@@ -10418,6 +10482,20 @@ impl RepoticsApp {
         let colors = theme.colors.clone();
         let sm = theme.text_size(TextSize::Sm);
         let xs = theme.text_size(TextSize::Xs);
+        if matches!(dialog.mode, LinearDialogMode::CreateLoading) {
+            let (message, color) = match &self.linear_metadata {
+                LinearLoad::Failed(error) => (
+                    format!("Could not load Linear workspace: {error}"),
+                    colors.danger,
+                ),
+                _ => ("Loading Linear workspace…".to_string(), colors.fg_muted),
+            };
+            return div()
+                .text_size(sm)
+                .text_color(color)
+                .child(message)
+                .into_any_element();
+        }
         let mut body = div().flex().flex_col().gap_4();
         let title = div()
             .flex()
@@ -10523,6 +10601,7 @@ impl RepoticsApp {
                         .child(assignee_select),
                 );
             }
+            LinearDialogMode::CreateLoading => {}
             LinearDialogMode::Create { projects, metadata } => {
                 let project_choices: Vec<Choice> = projects
                     .iter()
