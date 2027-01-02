@@ -120,6 +120,11 @@ pub(crate) fn menus(platform: MenuPlatform) -> Vec<AppMenu> {
                     MenuEntry::Command(ApplicationCommand::DistributeVertically),
                 ],
             },
+            MenuEntry::Separator,
+            MenuEntry::Submenu {
+                title: "Linear",
+                items: vec![MenuEntry::Command(ApplicationCommand::NewIssue)],
+            },
         ],
     });
 
@@ -198,6 +203,21 @@ mod tests {
                     .items
                     .contains(&MenuEntry::Command(ApplicationCommand::OpenWithEditor))
             );
+        }
+    }
+
+    #[test]
+    fn new_issue_lives_in_the_edit_menus_linear_submenu() {
+        for platform in [MenuPlatform::Linux, MenuPlatform::MacOs] {
+            let menus = menus(platform);
+            let edit = menus.iter().find(|menu| menu.title == "Edit").unwrap();
+            assert!(edit.items.iter().any(|entry| matches!(
+                entry,
+                MenuEntry::Submenu { title, items }
+                    if *title == "Linear"
+                        && items
+                            .contains(&MenuEntry::Command(ApplicationCommand::NewIssue))
+            )));
         }
     }
 

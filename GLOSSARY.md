@@ -107,7 +107,7 @@ A **Workspace file** the author loaded before, paired with the **Project** direc
 _Avoid_: recent workspace (that is the model), recent file
 
 **Edit menu**:
-The **Menu bar**'s menu for file and layout editing: *Open with editor*, *Undo*, *Redo*, *Edit layout*, *Done editing*, *Calculate layout*, the *Align* submenu and the *Distribute* submenu.
+The **Menu bar**'s menu for file and layout editing: *Open with editor*, *Undo*, *Redo*, *Edit layout*, *Done editing*, *Calculate layout*, the *Align* submenu, the *Distribute* submenu and the *Linear* submenu (*New issue (Linear)*).
 
 **View menu**:
 The **Menu bar**'s menu for reader pages and tools: *Dashboard*, *C4*, *Documentation*, *Workspace ADRs*, *Toggle theme* and *Command palette*.

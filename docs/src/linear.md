@@ -18,5 +18,5 @@ Repotics ignores browser requests to the sign-in callback address that do not be
 - The **Linear configuration dialog** also handles signing out and removing unavailable or stale Linear project associations.
 - The board groups issues into workflow-state columns across the teams of the associated Linear projects. Filter by Linear project or *Assigned to me*.
 - Click an issue card to open its **Issue dialog** and edit the title, description, workflow state, assignee and priority. Comments appear read-only.
-- *New issue* opens the same dialog to create an issue in an associated Linear project and team.
+- *New issue* opens the same dialog to create an issue in an associated Linear project and team. The same command, *New issue (Linear)*, is available from the **Command palette** and the **Edit menu**'s **Linear** submenu.
 - Initial Linear sign-in uses OAuth with the `read,issues:create` scopes.

@@ -66,6 +66,7 @@ pub(crate) enum ApplicationCommand {
     DoneEditing,
     EditLayout,
     Linear,
+    NewIssue,
     NewWindow,
     OpenDirectory,
     OpenWithEditor,
@@ -80,7 +81,7 @@ pub(crate) enum ApplicationCommand {
 
 impl ApplicationCommand {
     /// Every application command in title order.
-    pub(crate) const ALL: [Self; 26] = [
+    pub(crate) const ALL: [Self; 27] = [
         Self::AlignBottom,
         Self::AlignHorizontalCenters,
         Self::AlignLeft,
@@ -97,6 +98,7 @@ impl ApplicationCommand {
         Self::DoneEditing,
         Self::EditLayout,
         Self::Linear,
+        Self::NewIssue,
         Self::NewWindow,
         Self::OpenDirectory,
         Self::OpenWithEditor,
@@ -127,6 +129,7 @@ impl ApplicationCommand {
             Self::DoneEditing => "Done editing",
             Self::EditLayout => "Edit layout",
             Self::Linear => "Linear",
+            Self::NewIssue => "New issue (Linear)",
             Self::NewWindow => "New window",
             Self::OpenDirectory => "Open directory",
             Self::OpenWithEditor => "Open with editor",

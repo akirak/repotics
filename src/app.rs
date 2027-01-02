@@ -1569,6 +1569,7 @@ impl RepoticsApp {
                 self.page != AppPage::Documentation && self.has_reader_documents()
             }
             ApplicationCommand::Linear => self.has_linear_tab() && self.page != AppPage::Linear,
+            ApplicationCommand::NewIssue => self.has_linear_tab(),
             ApplicationCommand::WorkspaceAdrs => {
                 self.workspace
                     .as_ref()
@@ -1640,6 +1641,7 @@ impl RepoticsApp {
                 self.toggle_edit_mode(window, cx)
             }
             ApplicationCommand::Linear => self.select_page(AppPage::Linear, window, cx),
+            ApplicationCommand::NewIssue => self.open_linear_create_dialog(window, cx),
             ApplicationCommand::NewWindow => self.open_new_window(cx),
             ApplicationCommand::OpenDirectory => self.choose_project_directory(window, cx),
             ApplicationCommand::OpenWithEditor => self.open_current_document_with_editor(cx),
