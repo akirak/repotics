@@ -790,6 +790,7 @@ impl RepoticsApp {
         self.startup_error = None;
         self.clear_workspace_state(cx);
         self.project_dir = Some(project_dir.clone());
+        window.set_window_title(&window_title(Some(&project_dir)));
         self.linear_dialog_generation = self.linear_dialog_generation.wrapping_add(1);
         self.linear_dialog = None;
         self.linear_switch = None;
@@ -7468,6 +7469,14 @@ fn project_directory_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+/// Formats the native window title for the project the window displays.
+fn window_title(project: Option<&Path>) -> String {
+    match project {
+        Some(project) => format!("Repotics — {}", project.display()),
+        None => "Repotics".to_string(),
+    }
+}
+
 fn choose_initial_page(
     workspace: &LoadedWorkspace,
     requested: Option<StartupPage>,
@@ -10978,7 +10987,7 @@ pub fn window_options(cx: &mut App) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
-            title: Some("Repotics".into()),
+            title: Some(window_title(None).into()),
 
             ..TitlebarOptions::default()
         }),
