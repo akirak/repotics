@@ -273,11 +273,7 @@ impl LinearClient {
         Ok(())
     }
 
-    fn check_epoch(
-        &self,
-        epoch: &Arc<AtomicU64>,
-        expected: u64,
-    ) -> Result<(), LinearError> {
+    fn check_epoch(&self, epoch: &Arc<AtomicU64>, expected: u64) -> Result<(), LinearError> {
         if epoch.load(Ordering::SeqCst) != expected {
             return Err(LinearError::Cancelled);
         }

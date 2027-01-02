@@ -147,7 +147,10 @@ fn form_encode(pairs: &[(&str, &str)]) -> String {
 
 #[derive(Debug, PartialEq, Eq)]
 enum CallbackParams {
-    Code { code: String, state: Option<String> },
+    Code {
+        code: String,
+        state: Option<String>,
+    },
     Denied {
         message: String,
         state: Option<String>,
@@ -585,7 +588,8 @@ mod tests {
                 assert!(response.starts_with("HTTP/1.1 400"), "{response}");
             }
             let mut stream = TcpStream::connect(address).unwrap();
-            let request = "GET /oauth/callback?code=good&state=expected HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+            let request =
+                "GET /oauth/callback?code=good&state=expected HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
             stream.write_all(request.as_bytes()).unwrap();
             let _ = stream.shutdown(std::net::Shutdown::Write);
             let mut response = String::new();

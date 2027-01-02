@@ -414,6 +414,10 @@ _Avoid_: status, column (the board's drawing of a workflow state), stage
 The board in the **Linear tab** that groups **Issue**s into one column per **Workflow state**. Selecting an **Issue** opens the **Issue dialog**.
 _Avoid_: Trello board, Kanban board, issue list
 
+**Linear board cache**:
+The issues and columns a **Project**'s **Linear tab** keeps from its last successful fetch so reopening the tab shows them without loading again. It does not outlive the app session and is never a source of truth: a refresh, an **Issue** change or a **Linear project association** change replaces or invalidates it.
+_Avoid_: issue cache, Linear issue store
+
 **Issue dialog**:
 The in-window dialog that shows one **Issue**'s details, its read-only comments and its editable fields, with Save, Cancel and Close actions.
 _Avoid_: issue modal, issue detail pane, issue panel

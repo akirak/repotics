@@ -227,13 +227,131 @@ enum LinearLoad<T> {
     Failed(String),
 }
 
+const LINEAR_BOARD_FRESHNESS_SECS: u64 = 5 * 60;
+
 #[derive(Default)]
-struct LinearBoardState {
+struct LinearBoardCacheEntry {
     columns: Vec<LinearColumnState>,
-    loading: bool,
-    error: Option<String>,
     project_filter: Option<String>,
     mine_only: bool,
+    last_success_at: Option<u64>,
+    last_attempt_at: Option<u64>,
+    in_flight: Option<u64>,
+    error: Option<String>,
+    generation: u64,
+}
+
+impl LinearBoardCacheEntry {
+    fn has_snapshot(&self) -> bool {
+        self.last_success_at.is_some()
+    }
+
+    fn loading(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    fn begin_refresh(&mut self, request_id: u64) {
+        self.in_flight = Some(request_id);
+        self.error = None;
+        self.generation = self.generation.wrapping_add(1);
+        for column in &mut self.columns {
+            column.loading_more = false;
+            column.error = None;
+        }
+    }
+
+    fn apply_refresh_success(&mut self, columns: Vec<LinearColumnState>, now: u64) {
+        self.columns = columns;
+        self.last_success_at = Some(now);
+        self.last_attempt_at = Some(now);
+        self.in_flight = None;
+        self.error = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Records a failed refresh. Returns whether a snapshot was kept, so the
+    /// caller can show a toast instead of replacing the board with an error view.
+    fn apply_refresh_failure(&mut self, message: String, now: u64) -> bool {
+        let had_snapshot = self.has_snapshot();
+        self.in_flight = None;
+        self.last_attempt_at = Some(now);
+        if had_snapshot {
+            self.error = None;
+        } else {
+            self.columns.clear();
+            self.error = Some(message);
+        }
+        had_snapshot
+    }
+
+    fn cancel_in_flight(&mut self, request_id: u64) {
+        if self.in_flight == Some(request_id) {
+            self.in_flight = None;
+        }
+    }
+
+    fn invalidate_snapshot(&mut self) {
+        self.columns.clear();
+        self.last_success_at = None;
+        self.last_attempt_at = None;
+        self.error = None;
+        self.in_flight = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn apply_load_more(&mut self, key: &StateKey, page: linear::IssuePage) {
+        if let Some(column) = self.columns.iter_mut().find(|column| column.key == *key) {
+            column.loading_more = false;
+            column.issues.extend(page.issues);
+            column.has_more = page.has_more;
+            column.end_cursor = page.end_cursor;
+        }
+    }
+
+    fn set_load_more_error(&mut self, key: &StateKey, error: Option<String>) {
+        if let Some(column) = self.columns.iter_mut().find(|column| column.key == *key) {
+            column.loading_more = false;
+            column.error = error;
+        }
+    }
+
+    fn set_project_filter(&mut self, project_filter: Option<String>) -> bool {
+        if self.project_filter == project_filter {
+            return false;
+        }
+        self.project_filter = project_filter;
+        self.invalidate_snapshot();
+        true
+    }
+
+    fn set_mine_only(&mut self, mine_only: bool) -> bool {
+        if self.mine_only == mine_only {
+            return false;
+        }
+        self.mine_only = mine_only;
+        self.invalidate_snapshot();
+        true
+    }
+}
+
+type LinearBoardCacheMap = HashMap<PathBuf, HashMap<String, LinearBoardCacheEntry>>;
+
+fn linear_board_auto_refresh_allowed(
+    last_success_at: Option<u64>,
+    last_attempt_at: Option<u64>,
+    now: u64,
+) -> bool {
+    if let Some(success) = last_success_at
+        && now.saturating_sub(success) < LINEAR_BOARD_FRESHNESS_SECS
+    {
+        return false;
+    }
+    if let Some(attempt) = last_attempt_at
+        && now.saturating_sub(attempt) < LINEAR_BOARD_FRESHNESS_SECS
+    {
+        return false;
+    }
+    true
 }
 
 struct LinearColumnState {
@@ -386,8 +504,8 @@ pub struct RepoticsApp {
     linear_refresh_lock: Arc<Mutex<()>>,
     linear_metadata: LinearLoad<LinearMetadata>,
     linear_metadata_generation: u64,
-    linear_board: LinearBoardState,
-    linear_board_generation: u64,
+    linear_boards: LinearBoardCacheMap,
+    linear_board_request_seq: u64,
     linear_dialog: Option<LinearIssueDialog>,
     linear_dialog_generation: u64,
     linear_switch: Option<PendingLinearSwitch>,
@@ -543,8 +661,8 @@ impl RepoticsApp {
             linear_refresh_lock: Arc::new(Mutex::new(())),
             linear_metadata: LinearLoad::Idle,
             linear_metadata_generation: 0,
-            linear_board: LinearBoardState::default(),
-            linear_board_generation: 0,
+            linear_boards: LinearBoardCacheMap::new(),
+            linear_board_request_seq: 0,
             linear_dialog: None,
             linear_dialog_generation: 0,
             linear_switch: None,
@@ -672,8 +790,6 @@ impl RepoticsApp {
         self.startup_error = None;
         self.clear_workspace_state(cx);
         self.project_dir = Some(project_dir.clone());
-        self.linear_board = LinearBoardState::default();
-        self.linear_board_generation = self.linear_board_generation.wrapping_add(1);
         self.linear_dialog_generation = self.linear_dialog_generation.wrapping_add(1);
         self.linear_dialog = None;
         self.linear_switch = None;
@@ -737,7 +853,7 @@ impl RepoticsApp {
             self.apply_project_page_request(requested_page, cx);
         }
         if self.page == AppPage::Linear {
-            self.start_linear_board_refresh(cx);
+            self.ensure_linear_board_refreshed(cx);
         } else if self.page == AppPage::Dashboard
             && self.linear_connection.is_some()
             && matches!(self.linear_metadata, LinearLoad::Idle)
@@ -2948,7 +3064,7 @@ impl RepoticsApp {
             self.reconcile_documentation_state(cx);
         }
         if page == AppPage::Linear {
-            self.start_linear_board_refresh(cx);
+            self.ensure_linear_board_refreshed(cx);
         }
         if page == AppPage::Dashboard
             && self.linear_connection.is_some()
@@ -7722,6 +7838,72 @@ impl RepoticsApp {
         }
     }
 
+    fn linear_board(&self) -> Option<&LinearBoardCacheEntry> {
+        let project = self.project_dir.as_deref()?;
+        let workspace_id = self.linear_connection.as_ref()?.workspace_id.as_str();
+        self.linear_boards.get(project)?.get(workspace_id)
+    }
+
+    fn linear_board_for(
+        &self,
+        project: &Path,
+        workspace_id: &str,
+    ) -> Option<&LinearBoardCacheEntry> {
+        self.linear_boards.get(project)?.get(workspace_id)
+    }
+
+    fn linear_board_for_mut(
+        &mut self,
+        project: &Path,
+        workspace_id: &str,
+    ) -> Option<&mut LinearBoardCacheEntry> {
+        self.linear_boards.get_mut(project)?.get_mut(workspace_id)
+    }
+
+    fn ensure_linear_board(
+        &mut self,
+        project: &Path,
+        workspace_id: &str,
+    ) -> &mut LinearBoardCacheEntry {
+        self.linear_boards
+            .entry(project.to_path_buf())
+            .or_default()
+            .entry(workspace_id.to_string())
+            .or_default()
+    }
+
+    fn ensure_current_linear_board(&mut self) -> Option<&mut LinearBoardCacheEntry> {
+        let project = self.project_dir.clone()?;
+        let workspace_id = self.linear_connection.as_ref()?.workspace_id.clone();
+        Some(self.ensure_linear_board(&project, &workspace_id))
+    }
+
+    fn current_linear_board_mut(&mut self) -> Option<&mut LinearBoardCacheEntry> {
+        let project = self.project_dir.clone()?;
+        let workspace_id = self.linear_connection.as_ref()?.workspace_id.clone();
+        self.linear_board_for_mut(&project, &workspace_id)
+    }
+
+    fn cancel_all_linear_board_requests(&mut self) {
+        for workspaces in self.linear_boards.values_mut() {
+            for entry in workspaces.values_mut() {
+                entry.in_flight = None;
+            }
+        }
+    }
+
+    fn remove_linear_board_entry(&mut self, project: &Path, workspace_id: &str) {
+        let empty = if let Some(workspaces) = self.linear_boards.get_mut(project) {
+            workspaces.remove(workspace_id);
+            workspaces.is_empty()
+        } else {
+            false
+        };
+        if empty {
+            self.linear_boards.remove(project);
+        }
+    }
+
     fn linear_associations_for_current(&self) -> Vec<LinearProjectAssociation> {
         let (Some(project), Some(connection)) =
             (self.project_dir.as_deref(), self.linear_connection.as_ref())
@@ -7747,7 +7929,9 @@ impl RepoticsApp {
             })
             .map(|association| association.project_id)
             .collect();
-        if let Some(filter) = self.linear_board.project_filter.as_ref()
+        if let Some(filter) = self
+            .linear_board()
+            .and_then(|entry| entry.project_filter.as_ref())
             && ids.iter().any(|id| id == filter)
         {
             ids = vec![filter.clone()];
@@ -7825,8 +8009,7 @@ impl RepoticsApp {
         self.linear_signing_in = false;
         self.linear_metadata = LinearLoad::Idle;
         self.linear_metadata_generation = self.linear_metadata_generation.wrapping_add(1);
-        self.linear_board = LinearBoardState::default();
-        self.linear_board_generation = self.linear_board_generation.wrapping_add(1);
+        self.linear_boards.clear();
         self.linear_dialog_generation = self.linear_dialog_generation.wrapping_add(1);
         self.linear_dialog = None;
         self.linear_switch = None;
@@ -7849,8 +8032,6 @@ impl RepoticsApp {
             self.page = AppPage::Dashboard;
             self.active_closable_tab = None;
             self.edit_mode = false;
-            self.linear_board = LinearBoardState::default();
-            self.linear_board_generation = self.linear_board_generation.wrapping_add(1);
             self.linear_dialog_generation = self.linear_dialog_generation.wrapping_add(1);
             self.linear_dialog = None;
             self.sync_menus(cx);
@@ -7875,9 +8056,12 @@ impl RepoticsApp {
         let refresh_lock = self.linear_refresh_lock.clone();
         let expected = epoch.load(Ordering::SeqCst);
         let task = cx.background_spawn(async move {
-            let mut client =
-                LinearClient::new(credentials)
-                    .with_epoch_guard(task_epoch, expected, store_lock, refresh_lock);
+            let mut client = LinearClient::new(credentials).with_epoch_guard(
+                task_epoch,
+                expected,
+                store_lock,
+                refresh_lock,
+            );
             let result = client.fetch_metadata();
             let credentials = client.credentials().clone();
             (result, credentials)
@@ -7912,48 +8096,92 @@ impl RepoticsApp {
         .detach();
     }
 
-    fn start_linear_board_refresh(&mut self, cx: &mut Context<Self>) {
+    fn ensure_linear_board_refreshed(&mut self, cx: &mut Context<Self>) {
         let Some(credentials) = self.linear_connection.clone() else {
             return;
         };
         let Some(project) = self.project_dir.clone() else {
             return;
         };
-        let fetch_project = project.clone();
+        let workspace_id = credentials.workspace_id.clone();
+        let should_start = {
+            let entry = self.ensure_linear_board(&project, &workspace_id);
+            entry.in_flight.is_none()
+                && linear_board_auto_refresh_allowed(
+                    entry.last_success_at,
+                    entry.last_attempt_at,
+                    linear::credentials::unix_now(),
+                )
+        };
+        if should_start {
+            self.start_linear_board_refresh_for(project, credentials, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn refresh_linear_board_now(&mut self, cx: &mut Context<Self>) {
+        let Some(credentials) = self.linear_connection.clone() else {
+            return;
+        };
+        let Some(project) = self.project_dir.clone() else {
+            return;
+        };
+        self.start_linear_board_refresh_for(project, credentials, cx);
+    }
+
+    fn invalidate_current_linear_board(&mut self) {
+        if let Some(entry) = self.current_linear_board_mut() {
+            entry.invalidate_snapshot();
+        }
+    }
+
+    fn start_linear_board_refresh_for(
+        &mut self,
+        project: PathBuf,
+        credentials: LinearCredentials,
+        cx: &mut Context<Self>,
+    ) {
+        let workspace_id = credentials.workspace_id.clone();
         let associated_ids: Vec<String> = self
             .linear_associations
-            .associations_for_workspace(&project, &credentials.workspace_id)
+            .associations_for_workspace(&project, &workspace_id)
             .map(|association| association.project_id.clone())
             .collect();
         if associated_ids.is_empty() {
-            self.linear_board = LinearBoardState::default();
+            self.remove_linear_board_entry(&project, &workspace_id);
+            cx.notify();
             return;
         }
         let metadata_snapshot = match &self.linear_metadata {
             LinearLoad::Loaded(metadata) => Some(metadata.clone()),
             _ => None,
         };
-        let project_filter = self.linear_board.project_filter.clone();
-        let mine_id = if self.linear_board.mine_only {
-            Some(credentials.viewer_id.clone())
-        } else {
-            None
+        let request_id = self.linear_board_request_seq.wrapping_add(1);
+        self.linear_board_request_seq = request_id;
+        let (project_filter, mine_id) = {
+            let entry = self.ensure_linear_board(&project, &workspace_id);
+            entry.begin_refresh(request_id);
+            (
+                entry.project_filter.clone(),
+                entry.mine_only.then(|| credentials.viewer_id.clone()),
+            )
         };
-        let generation = self.linear_board_generation.wrapping_add(1);
-        self.linear_board_generation = generation;
-        self.linear_board.columns.clear();
-        self.linear_board.loading = true;
-        self.linear_board.error = None;
         cx.notify();
         let epoch = self.linear_epoch.clone();
         let task_epoch = epoch.clone();
         let store_lock = self.linear_store_lock.clone();
         let refresh_lock = self.linear_refresh_lock.clone();
         let expected = epoch.load(Ordering::SeqCst);
+        let task_project = project.clone();
+        let task_workspace = workspace_id.clone();
         let task = cx.background_spawn(async move {
-            let mut client =
-                LinearClient::new(credentials)
-                    .with_epoch_guard(task_epoch, expected, store_lock, refresh_lock);
+            let mut client = LinearClient::new(credentials).with_epoch_guard(
+                task_epoch,
+                expected,
+                store_lock,
+                refresh_lock,
+            );
             let outcome: Result<(LinearMetadata, Vec<ColumnIssues>), LinearError> = (|| {
                 let metadata = match metadata_snapshot {
                     Some(metadata) => metadata,
@@ -7994,17 +8222,20 @@ impl RepoticsApp {
         cx.spawn(async move |this, cx| {
             let (outcome, credentials) = task.await;
             let _ = this.update(cx, |this, cx| {
-                if epoch.load(Ordering::SeqCst) != expected
-                    || this.linear_board_generation != generation
-                    || this.project_dir.as_deref() != Some(fetch_project.as_path())
-                {
+                if epoch.load(Ordering::SeqCst) != expected {
+                    return;
+                }
+                let still_current = this
+                    .linear_board_for(&task_project, &task_workspace)
+                    .is_some_and(|entry| entry.in_flight == Some(request_id));
+                if !still_current {
                     return;
                 }
                 this.apply_linear_credentials(&credentials);
                 match outcome {
                     Ok((metadata, pages)) => {
                         this.apply_linear_metadata(metadata);
-                        this.linear_board.columns = pages
+                        let columns: Vec<LinearColumnState> = pages
                             .into_iter()
                             .map(|page| LinearColumnState {
                                 key: page.key.clone(),
@@ -8016,22 +8247,55 @@ impl RepoticsApp {
                                 error: None,
                             })
                             .collect();
-                        this.linear_board.loading = false;
-                        this.linear_board.error = None;
-                        this.record_linear_issues_fetched(&fetch_project);
+                        let now = linear::credentials::unix_now();
+                        if let Some(entry) =
+                            this.linear_board_for_mut(&task_project, &task_workspace)
+                        {
+                            entry.apply_refresh_success(columns, now);
+                        }
+                        this.record_linear_issues_fetched(&task_project);
                     }
-                    Err(LinearError::Cancelled) => return,
+                    Err(LinearError::Cancelled) => {
+                        if let Some(entry) =
+                            this.linear_board_for_mut(&task_project, &task_workspace)
+                        {
+                            entry.cancel_in_flight(request_id);
+                        }
+                        cx.notify();
+                        return;
+                    }
                     Err(LinearError::SessionExpired(message)) => {
                         if this.handle_linear_session_expired(&credentials, Some(message), cx) {
                             return;
                         }
-                        this.linear_board.loading = false;
-                        this.start_linear_board_refresh(cx);
+                        if let Some(entry) =
+                            this.linear_board_for_mut(&task_project, &task_workspace)
+                        {
+                            entry.cancel_in_flight(request_id);
+                        }
+                        if let Some(current) = this.linear_connection.clone() {
+                            this.start_linear_board_refresh_for(task_project, current, cx);
+                        } else {
+                            cx.notify();
+                        }
                         return;
                     }
                     Err(LinearError::Other(message)) => {
-                        this.linear_board.loading = false;
-                        this.linear_board.error = Some(message);
+                        let now = linear::credentials::unix_now();
+                        let had_snapshot = if let Some(entry) =
+                            this.linear_board_for_mut(&task_project, &task_workspace)
+                        {
+                            entry.apply_refresh_failure(message.clone(), now)
+                        } else {
+                            false
+                        };
+                        if had_snapshot {
+                            this.notify(
+                                format!("Could not refresh Linear issues: {message}"),
+                                Severity::Danger,
+                                cx,
+                            );
+                        }
                     }
                 }
                 cx.notify();
@@ -8041,44 +8305,43 @@ impl RepoticsApp {
     }
 
     fn start_linear_load_more(&mut self, key: StateKey, cx: &mut Context<Self>) {
-        let Some(column) = self
-            .linear_board
-            .columns
-            .iter()
-            .find(|column| column.key == key)
-        else {
-            return;
-        };
-        if column.loading_more {
-            return;
-        }
-        let Some(cursor) = column.end_cursor.clone() else {
-            return;
-        };
         let Some(credentials) = self.linear_connection.clone() else {
             return;
         };
-        let Some(fetch_project) = self.project_dir.clone() else {
+        let Some(project) = self.project_dir.clone() else {
+            return;
+        };
+        let workspace_id = credentials.workspace_id.clone();
+        let Some((cursor, mine_id, generation)) = self
+            .linear_board_for(&project, &workspace_id)
+            .and_then(|entry| {
+                let column = entry.columns.iter().find(|column| column.key == key)?;
+                if column.loading_more {
+                    return None;
+                }
+                let cursor = column.end_cursor.clone()?;
+                Some((
+                    cursor,
+                    entry.mine_only.then(|| credentials.viewer_id.clone()),
+                    entry.generation,
+                ))
+            })
+        else {
             return;
         };
         let project_ids = self.linear_selected_project_ids();
         if project_ids.is_empty() {
             return;
         }
-        let mine_id = self
-            .linear_board
-            .mine_only
-            .then(|| credentials.viewer_id.clone());
-        let generation = self.linear_board_generation;
-        if let Some(column) = self
-            .linear_board
-            .columns
-            .iter_mut()
-            .find(|column| column.key == key)
-        {
-            column.loading_more = true;
-            column.error = None;
-        }
+        let Some(column) = self
+            .linear_board_for_mut(&project, &workspace_id)
+            .filter(|entry| entry.generation == generation)
+            .and_then(|entry| entry.columns.iter_mut().find(|column| column.key == key))
+        else {
+            return;
+        };
+        column.loading_more = true;
+        column.error = None;
         cx.notify();
         let epoch = self.linear_epoch.clone();
         let task_epoch = epoch.clone();
@@ -8092,9 +8355,12 @@ impl RepoticsApp {
             after: Some(cursor),
         };
         let task = cx.background_spawn(async move {
-            let mut client =
-                LinearClient::new(credentials)
-                    .with_epoch_guard(task_epoch, expected, store_lock, refresh_lock);
+            let mut client = LinearClient::new(credentials).with_epoch_guard(
+                task_epoch,
+                expected,
+                store_lock,
+                refresh_lock,
+            );
             let result = client.fetch_issue_page(query);
             let credentials = client.credentials().clone();
             (result, credentials)
@@ -8102,10 +8368,13 @@ impl RepoticsApp {
         cx.spawn(async move |this, cx| {
             let (result, credentials) = task.await;
             let _ = this.update(cx, |this, cx| {
-                if epoch.load(Ordering::SeqCst) != expected
-                    || this.linear_board_generation != generation
-                    || this.project_dir.as_deref() != Some(fetch_project.as_path())
-                {
+                if epoch.load(Ordering::SeqCst) != expected {
+                    return;
+                }
+                let still_current = this
+                    .linear_board_for(&project, &workspace_id)
+                    .is_some_and(|entry| entry.generation == generation);
+                if !still_current {
                     return;
                 }
                 this.apply_linear_credentials(&credentials);
@@ -8113,41 +8382,47 @@ impl RepoticsApp {
                     if this.handle_linear_session_expired(&credentials, Some(message.clone()), cx) {
                         return;
                     }
-                    if let Some(column) = this
-                        .linear_board
-                        .columns
-                        .iter_mut()
-                        .find(|column| column.key == key)
+                    if let Some(entry) = this
+                        .linear_board_for_mut(&project, &workspace_id)
+                        .filter(|entry| entry.generation == generation)
                     {
-                        column.loading_more = false;
-                        column.error = Some(message.clone());
+                        entry.set_load_more_error(&key, Some(message.clone()));
                     }
                     cx.notify();
                     return;
                 }
-                let Some(column) = this
-                    .linear_board
-                    .columns
-                    .iter_mut()
-                    .find(|column| column.key == key)
-                else {
-                    return;
-                };
-                column.loading_more = false;
-                let mut fetched = false;
                 match result {
                     Ok(page) => {
-                        column.issues.extend(page.issues);
-                        column.has_more = page.has_more;
-                        column.end_cursor = page.end_cursor;
-                        fetched = true;
+                        let applied = if let Some(entry) = this
+                            .linear_board_for_mut(&project, &workspace_id)
+                            .filter(|entry| entry.generation == generation)
+                        {
+                            entry.apply_load_more(&key, page);
+                            true
+                        } else {
+                            false
+                        };
+                        if applied {
+                            this.record_linear_issues_fetched(&project);
+                        }
                     }
-                    Err(LinearError::Cancelled) => return,
-                    Err(LinearError::Other(message)) => column.error = Some(message),
+                    Err(LinearError::Cancelled) => {
+                        if let Some(entry) = this
+                            .linear_board_for_mut(&project, &workspace_id)
+                            .filter(|entry| entry.generation == generation)
+                        {
+                            entry.set_load_more_error(&key, None);
+                        }
+                    }
+                    Err(LinearError::Other(message)) => {
+                        if let Some(entry) = this
+                            .linear_board_for_mut(&project, &workspace_id)
+                            .filter(|entry| entry.generation == generation)
+                        {
+                            entry.set_load_more_error(&key, Some(message));
+                        }
+                    }
                     Err(LinearError::SessionExpired(_)) => return,
-                }
-                if fetched {
-                    this.record_linear_issues_fetched(&fetch_project);
                 }
                 cx.notify();
             });
@@ -8161,19 +8436,27 @@ impl RepoticsApp {
         } else {
             Some(value)
         };
-        if self.linear_board.project_filter == filter {
+        let changed = match self.ensure_current_linear_board() {
+            Some(entry) => entry.set_project_filter(filter),
+            None => return,
+        };
+        if !changed {
             return;
         }
-        self.linear_board.project_filter = filter;
-        self.start_linear_board_refresh(cx);
+        self.refresh_linear_board_now(cx);
+        cx.notify();
     }
 
     fn set_linear_board_mine_only(&mut self, checked: bool, cx: &mut Context<Self>) {
-        if self.linear_board.mine_only == checked {
+        let changed = match self.ensure_current_linear_board() {
+            Some(entry) => entry.set_mine_only(checked),
+            None => return,
+        };
+        if !changed {
             return;
         }
-        self.linear_board.mine_only = checked;
-        self.start_linear_board_refresh(cx);
+        self.refresh_linear_board_now(cx);
+        cx.notify();
     }
 
     fn start_linear_sign_in(&mut self, cx: &mut Context<Self>) {
@@ -8274,12 +8557,19 @@ impl RepoticsApp {
                                 );
                             }
                         }
+                        let switched_workspace = clear_other_workspaces
+                            || this.linear_connection.as_ref().is_some_and(|current| {
+                                current.workspace_id != credentials.workspace_id
+                            });
+                        if switched_workspace {
+                            this.linear_boards.clear();
+                        } else {
+                            this.cancel_all_linear_board_requests();
+                        }
                         this.linear_connection = Some(credentials.clone());
                         this.linear_metadata = LinearLoad::Idle;
                         this.linear_metadata_generation =
                             this.linear_metadata_generation.wrapping_add(1);
-                        this.linear_board = LinearBoardState::default();
-                        this.linear_board_generation = this.linear_board_generation.wrapping_add(1);
                         this.linear_dialog_generation =
                             this.linear_dialog_generation.wrapping_add(1);
                         this.linear_dialog = None;
@@ -8296,7 +8586,7 @@ impl RepoticsApp {
                         if this.page == AppPage::Dashboard {
                             this.start_linear_metadata_refresh(cx);
                         } else if this.page == AppPage::Linear {
-                            this.start_linear_board_refresh(cx);
+                            this.ensure_linear_board_refreshed(cx);
                         }
                         this.sync_menus(cx);
                         cx.notify();
@@ -8311,15 +8601,14 @@ impl RepoticsApp {
                         this.linear_metadata = LinearLoad::Idle;
                         this.linear_metadata_generation =
                             this.linear_metadata_generation.wrapping_add(1);
-                        this.linear_board = LinearBoardState::default();
-                        this.linear_board_generation = this.linear_board_generation.wrapping_add(1);
+                        this.cancel_all_linear_board_requests();
                         this.linear_dialog_generation =
                             this.linear_dialog_generation.wrapping_add(1);
                         this.linear_dialog = None;
                         if this.page == AppPage::Dashboard {
                             this.start_linear_metadata_refresh(cx);
                         } else if this.page == AppPage::Linear {
-                            this.start_linear_board_refresh(cx);
+                            this.ensure_linear_board_refreshed(cx);
                         }
                         cx.notify();
                     }
@@ -8371,8 +8660,7 @@ impl RepoticsApp {
         self.linear_signing_in = false;
         self.linear_metadata = LinearLoad::Idle;
         self.linear_metadata_generation = self.linear_metadata_generation.wrapping_add(1);
-        self.linear_board = LinearBoardState::default();
-        self.linear_board_generation = self.linear_board_generation.wrapping_add(1);
+        self.linear_boards.clear();
         self.linear_dialog_generation = self.linear_dialog_generation.wrapping_add(1);
         self.linear_dialog = None;
         self.linear_switch = None;
@@ -8438,6 +8726,10 @@ impl RepoticsApp {
             cx.notify();
             return;
         }
+        self.invalidate_current_linear_board();
+        if self.page == AppPage::Linear {
+            self.refresh_linear_board_now(cx);
+        }
         self.sync_menus(cx);
         cx.notify();
     }
@@ -8455,10 +8747,16 @@ impl RepoticsApp {
             cx.notify();
             return;
         }
-        if self.linear_board.project_filter.as_deref() == Some(project_id.as_str()) {
-            self.linear_board.project_filter = None;
+        if let Some(entry) = self.current_linear_board_mut() {
+            if entry.project_filter.as_deref() == Some(project_id.as_str()) {
+                entry.project_filter = None;
+            }
+            entry.invalidate_snapshot();
         }
         self.enforce_linear_page_fallback(cx);
+        if self.page == AppPage::Linear {
+            self.refresh_linear_board_now(cx);
+        }
         self.sync_menus(cx);
         cx.notify();
     }
@@ -8702,9 +9000,12 @@ impl RepoticsApp {
         let refresh_lock = self.linear_refresh_lock.clone();
         let expected = epoch.load(Ordering::SeqCst);
         let task = cx.background_spawn(async move {
-            let mut client =
-                LinearClient::new(credentials)
-                    .with_epoch_guard(task_epoch, expected, store_lock, refresh_lock);
+            let mut client = LinearClient::new(credentials).with_epoch_guard(
+                task_epoch,
+                expected,
+                store_lock,
+                refresh_lock,
+            );
             let result = client.fetch_comments(&issue_id);
             let credentials = client.credentials().clone();
             (result, credentials)
@@ -8911,9 +9212,12 @@ impl RepoticsApp {
         let refresh_lock = self.linear_refresh_lock.clone();
         let expected = epoch.load(Ordering::SeqCst);
         let task = cx.background_spawn(async move {
-            let mut client =
-                LinearClient::new(credentials)
-                    .with_epoch_guard(task_epoch, expected, store_lock, refresh_lock);
+            let mut client = LinearClient::new(credentials).with_epoch_guard(
+                task_epoch,
+                expected,
+                store_lock,
+                refresh_lock,
+            );
             let result = match mutation {
                 LinearMutation::Create { input } => client.create_issue(input),
                 LinearMutation::Update { issue_id, input } => client.update_issue(&issue_id, input),
@@ -8950,9 +9254,7 @@ impl RepoticsApp {
                         this.linear_dialog = None;
                         this.linear_dialog_generation =
                             this.linear_dialog_generation.wrapping_add(1);
-                        if this.page == AppPage::Linear {
-                            this.start_linear_board_refresh(cx);
-                        }
+                        this.refresh_linear_board_now(cx);
                         cx.notify();
                     }
                     Err(LinearError::Cancelled) => return,
@@ -9217,11 +9519,20 @@ impl RepoticsApp {
                 None => true,
             })
             .collect();
+        let board = self.linear_board();
+        let columns = board.map(|entry| entry.columns.as_slice()).unwrap_or(&[]);
+        let selected_project = board
+            .and_then(|entry| entry.project_filter.as_deref())
+            .unwrap_or_default()
+            .to_string();
+        let mine_only = board.is_some_and(|entry| entry.mine_only);
+        let loading = board.is_some_and(LinearBoardCacheEntry::loading);
+        let has_snapshot = board.is_some_and(LinearBoardCacheEntry::has_snapshot);
+        let board_error = board.and_then(|entry| entry.error.as_deref());
         let mut project_choices: Vec<Choice> = vec![Choice::new("", "All associated projects")];
         project_choices.extend(active_associations.iter().map(|association| {
             Choice::new(association.project_id.clone(), association.name.clone())
         }));
-        let selected_project = self.linear_board.project_filter.clone().unwrap_or_default();
         let project_filter = Select::new("linear-board-project-filter", project_choices)
             .selected(selected_project)
             .placeholder("All associated projects")
@@ -9230,7 +9541,7 @@ impl RepoticsApp {
             .on_change(cx.listener(|this, value: &SharedString, _window, cx| {
                 this.set_linear_board_project_filter(value.to_string(), cx);
             }));
-        let mine_filter = Checkbox::new("linear-board-mine-filter", self.linear_board.mine_only)
+        let mine_filter = Checkbox::new("linear-board-mine-filter", mine_only)
             .label("Assigned to me")
             .on_change(cx.processor(|this, checked: bool, _window, cx| {
                 this.set_linear_board_mine_only(checked, cx);
@@ -9243,12 +9554,15 @@ impl RepoticsApp {
             .child(div().w(px(260.0)).max_w_full().child(project_filter))
             .child(mine_filter)
             .child(
-                Button::new("linear-board-refresh", "Refresh")
-                    .size(ControlSize::Sm)
-                    .disabled(self.linear_board.loading)
-                    .on_click(cx.listener(|this, _, _window, cx| {
-                        this.start_linear_board_refresh(cx);
-                    })),
+                Button::new(
+                    "linear-board-refresh",
+                    if loading { "Refreshing…" } else { "Refresh" },
+                )
+                .size(ControlSize::Sm)
+                .disabled(loading)
+                .on_click(cx.listener(|this, _, _window, cx| {
+                    this.refresh_linear_board_now(cx);
+                })),
             )
             .child(
                 Button::new("linear-issue-create", "New issue")
@@ -9289,7 +9603,7 @@ impl RepoticsApp {
                     ),
             )
             .child(toolbar);
-        let body = if self.linear_board.loading && self.linear_board.columns.is_empty() {
+        let body = if loading && !has_snapshot {
             div()
                 .flex()
                 .flex_1()
@@ -9300,8 +9614,8 @@ impl RepoticsApp {
                 .text_color(colors.fg_muted)
                 .child("Loading issues…")
                 .into_any_element()
-        } else if let Some(error) = self.linear_board.error.as_ref()
-            && self.linear_board.columns.is_empty()
+        } else if let Some(error) = board_error
+            && !has_snapshot
         {
             div()
                 .flex()
@@ -9316,17 +9630,17 @@ impl RepoticsApp {
                         IconName::TriangleAlert,
                         "Could not load Linear issues",
                     )
-                    .detail(error.clone())
+                    .detail(error.to_string())
                     .action(
                         Button::new("linear-board-retry", "Retry")
                             .variant(ButtonVariant::Primary)
                             .on_click(cx.listener(|this, _, _window, cx| {
-                                this.start_linear_board_refresh(cx);
+                                this.refresh_linear_board_now(cx);
                             })),
                     ),
                 )
                 .into_any_element()
-        } else if self.linear_board.columns.is_empty() {
+        } else if columns.is_empty() {
             div()
                 .flex()
                 .flex_1()
@@ -9340,9 +9654,7 @@ impl RepoticsApp {
                 )
                 .into_any_element()
         } else {
-            let columns: Vec<AnyElement> = self
-                .linear_board
-                .columns
+            let column_elements: Vec<AnyElement> = columns
                 .iter()
                 .enumerate()
                 .map(|(index, column)| self.linear_column_element(index, column, cx))
@@ -9361,7 +9673,7 @@ impl RepoticsApp {
                         .gap_3()
                         .h_full()
                         .p_4()
-                        .children(columns),
+                        .children(column_elements),
                 )
                 .into_any_element()
         };
@@ -11031,5 +11343,164 @@ mod tests {
         assert_eq!(step_header_tab_index(0, 2, false), Some(1));
         assert_eq!(step_header_tab_index(0, 1, true), None);
         assert_eq!(step_header_tab_index(3, 3, true), None);
+    }
+
+    fn linear_issue(id: &str) -> LinearIssue {
+        LinearIssue {
+            id: id.to_string(),
+            identifier: id.to_string(),
+            title: id.to_string(),
+            description: None,
+            priority: 0.0,
+            state: None,
+            assignee: None,
+            team: None,
+            project: None,
+        }
+    }
+
+    fn linear_board_column(kind: &str, name: &str, issue_ids: &[&str]) -> LinearColumnState {
+        LinearColumnState {
+            key: StateKey::new(kind, name),
+            label: name.to_string(),
+            issues: issue_ids.iter().map(|id| linear_issue(id)).collect(),
+            has_more: false,
+            end_cursor: None,
+            loading_more: false,
+            error: None,
+        }
+    }
+
+    #[test]
+    fn linear_board_cache_auto_refresh_uses_freshness_and_failure_backoff() {
+        assert!(linear_board_auto_refresh_allowed(None, None, 1_000));
+        assert!(!linear_board_auto_refresh_allowed(
+            Some(1_000),
+            Some(1_000),
+            1_299
+        ));
+        assert!(linear_board_auto_refresh_allowed(
+            Some(1_000),
+            Some(1_000),
+            1_300
+        ));
+
+        // A failed automatic refresh keeps the old snapshot but delays the next attempt.
+        assert!(!linear_board_auto_refresh_allowed(
+            Some(1_000),
+            Some(1_500),
+            1_600
+        ));
+        assert!(linear_board_auto_refresh_allowed(
+            Some(1_000),
+            Some(1_500),
+            1_800
+        ));
+
+        // A failed first load also waits before retrying automatically.
+        assert!(!linear_board_auto_refresh_allowed(None, Some(2_000), 2_299));
+        assert!(linear_board_auto_refresh_allowed(None, Some(2_000), 2_300));
+    }
+
+    #[test]
+    fn linear_board_cache_keeps_cached_issues_on_refresh_failure() {
+        let mut entry = LinearBoardCacheEntry::default();
+        entry.begin_refresh(1);
+        assert!(entry.loading());
+        entry.apply_refresh_success(
+            vec![linear_board_column("unstarted", "Todo", &["issue-1"])],
+            1_000,
+        );
+        assert!(entry.has_snapshot());
+        assert!(!entry.loading());
+
+        entry.begin_refresh(2);
+        assert!(entry.loading());
+        assert!(entry.apply_refresh_failure("offline".into(), 1_200));
+        assert!(entry.has_snapshot());
+        assert_eq!(entry.columns.len(), 1);
+        assert_eq!(entry.columns[0].issues[0].id, "issue-1");
+        assert_eq!(entry.last_success_at, Some(1_000));
+        assert_eq!(entry.last_attempt_at, Some(1_200));
+        assert_eq!(entry.error, None);
+        assert!(!entry.loading());
+    }
+
+    #[test]
+    fn linear_board_cache_caches_empty_results_but_not_errors() {
+        let mut empty = LinearBoardCacheEntry::default();
+        empty.begin_refresh(1);
+        empty.apply_refresh_success(Vec::new(), 1_000);
+        assert!(empty.has_snapshot());
+        assert!(empty.columns.is_empty());
+        assert_eq!(empty.last_success_at, Some(1_000));
+
+        let mut failed = LinearBoardCacheEntry::default();
+        failed.begin_refresh(1);
+        assert!(!failed.apply_refresh_failure("offline".into(), 1_000));
+        assert!(!failed.has_snapshot());
+        assert_eq!(failed.error.as_deref(), Some("offline"));
+        assert_eq!(failed.last_attempt_at, Some(1_000));
+    }
+
+    #[test]
+    fn linear_board_cache_filter_changes_invalidate_the_snapshot() {
+        let mut entry = LinearBoardCacheEntry::default();
+        entry.begin_refresh(1);
+        entry.apply_refresh_success(
+            vec![linear_board_column("unstarted", "Todo", &["issue-1"])],
+            1_000,
+        );
+        assert!(entry.set_project_filter(Some("project-1".into())));
+        assert!(!entry.has_snapshot());
+        assert!(entry.columns.is_empty());
+        assert!(!entry.loading());
+        assert_eq!(entry.project_filter.as_deref(), Some("project-1"));
+        assert_eq!(entry.last_success_at, None);
+        assert_eq!(entry.last_attempt_at, None);
+        assert!(!entry.set_project_filter(Some("project-1".into())));
+        assert!(entry.set_mine_only(true));
+        assert_eq!(entry.project_filter.as_deref(), Some("project-1"));
+        assert!(entry.mine_only);
+    }
+
+    #[test]
+    fn linear_board_cache_load_more_keeps_freshness() {
+        let mut entry = LinearBoardCacheEntry::default();
+        let key = StateKey::new("started", "In Progress");
+        let mut column = linear_board_column("started", "In Progress", &["issue-1"]);
+        column.has_more = true;
+        column.end_cursor = Some("cursor-1".into());
+        entry.begin_refresh(1);
+        entry.apply_refresh_success(vec![column], 1_000);
+        entry.columns[0].loading_more = true;
+        entry.apply_load_more(
+            &key,
+            linear::IssuePage {
+                issues: vec![linear_issue("issue-2")],
+                has_more: false,
+                end_cursor: None,
+            },
+        );
+        assert_eq!(entry.columns[0].issues.len(), 2);
+        assert!(!entry.columns[0].loading_more);
+        assert_eq!(entry.last_success_at, Some(1_000));
+        assert_eq!(entry.last_attempt_at, Some(1_000));
+    }
+
+    #[test]
+    fn linear_board_cache_tracks_in_flight_requests() {
+        let mut entry = LinearBoardCacheEntry::default();
+        entry.begin_refresh(7);
+        assert!(entry.loading());
+        entry.cancel_in_flight(6);
+        assert!(entry.loading());
+        entry.cancel_in_flight(7);
+        assert!(!entry.loading());
+        entry.begin_refresh(8);
+        entry.begin_refresh(9);
+        assert_eq!(entry.in_flight, Some(9));
+        entry.cancel_in_flight(8);
+        assert_eq!(entry.in_flight, Some(9));
     }
 }
