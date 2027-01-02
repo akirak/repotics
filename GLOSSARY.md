@@ -92,14 +92,14 @@ A **Recently visited** row for a document that is in a **Closable tab**. It is r
 _Avoid_: pinned entry, pinned history entry
 
 **File menu**:
-The **Menu bar**'s menu for project commands: *Open directory*, **Quick open**, *Open workspace file with editor*, the **Recent menu**, *Save layout*, *Discard changes* and, on Linux, *Quit*. On macOS *Quit* sits in the **Application menu**.
+The **Menu bar**'s menu for opening windows and project commands: *New window*, *Open directory*, **Quick open**, *Open workspace file with editor*, the **Recent menu**, *Save layout*, *Discard changes* and, on Linux, *Quit*. On macOS *Quit* sits in the **Application menu**.
 
 **Recent menu**:
 The **File menu**'s submenu that lists **Recent project**s and **Recent workspace file**s in separate sections, projects first.
 _Avoid_: recent list, recent files menu
 
 **Recent project**:
-A **Project** the author opened before, listed newest first in the **Recent menu** and the wizard. Selecting it opens the project.
+A **Project** the author opened before, listed newest first in the **Recent menu** and the wizard. Selecting it opens the project, or brings the instance already showing it to the front.
 _Avoid_: recent directory
 
 **Recent workspace file**:

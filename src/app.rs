@@ -45,12 +45,14 @@ use gpui_kit::base::{
 
 use crate::{
     command::{
-        ApplicationCommand, CLOSE_TAB_SHORTCUT, COMMAND_PALETTE_SHORTCUT, NEXT_TAB_SHORTCUT,
-        OPEN_DIRECTORY_SHORTCUT, OPEN_WITH_EDITOR_SHORTCUT, PREVIOUS_TAB_SHORTCUT, PaletteCommand,
-        PaletteEntry, QUICK_OPEN_SHORTCUT, QUIT_SHORTCUT, filter_commands,
+        ApplicationCommand, CLOSE_TAB_SHORTCUT, COMMAND_PALETTE_SHORTCUT, NEW_WINDOW_SHORTCUT,
+        NEXT_TAB_SHORTCUT, OPEN_DIRECTORY_SHORTCUT, OPEN_WITH_EDITOR_SHORTCUT,
+        PREVIOUS_TAB_SHORTCUT, PaletteCommand, PaletteEntry, QUICK_OPEN_SHORTCUT, QUIT_SHORTCUT,
+        filter_commands,
     },
     diagram::{self, AlignKind, DistributeKind, SpacePanState},
     document, document_view,
+    instance::{FocusWake, ProjectAccess, ProjectInstanceLock, StartupInstance},
     linear::{
         self, ColumnIssues, IssueCreateInput, IssueQuery, IssueUpdateInput, LinearAssociations,
         LinearClient, LinearComment, LinearCredentials, LinearError, LinearIssue, LinearMetadata,
@@ -72,6 +74,7 @@ use crate::{
 actions!(
     repotics,
     [
+        NewWindow,
         OpenDirectory,
         OpenWithEditor,
         ToggleCommandPalette,
@@ -108,6 +111,7 @@ pub struct RunApplicationCommand {
 /// Binds the application's shortcuts.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new(NEW_WINDOW_SHORTCUT, NewWindow, None),
         KeyBinding::new(OPEN_DIRECTORY_SHORTCUT, OpenDirectory, None),
         KeyBinding::new(OPEN_WITH_EDITOR_SHORTCUT, OpenWithEditor, None),
         KeyBinding::new(COMMAND_PALETTE_SHORTCUT, ToggleCommandPalette, None),
@@ -302,9 +306,17 @@ struct LinearIssueDialog {
     _subscriptions: Vec<Subscription>,
 }
 
+enum ProjectInstanceAccess {
+    Granted(Option<ProjectInstanceLock>),
+    HandedOff,
+    Refused,
+}
+
 /// The root view of the Repotics desktop application.
 pub struct RepoticsApp {
     startup: StartupOptions,
+    focus_wake: Arc<FocusWake>,
+    instance_lock: Option<ProjectInstanceLock>,
     project_dir: Option<PathBuf>,
     workspace_files: Vec<PathBuf>,
     selected_workspace: Option<PathBuf>,
@@ -387,7 +399,17 @@ pub struct RepoticsApp {
 
 impl RepoticsApp {
     /// Opens the project or the project wizard into the application view.
-    pub fn new(options: StartupOptions, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        options: StartupOptions,
+        instance: StartupInstance,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let StartupInstance {
+            wake: focus_wake,
+            lock: initial_lock,
+        } = instance;
+        let focus_handle = window.window_handle();
         let toaster = cx.new(|_| Toaster::default());
         let doc_scroll = gpui::ScrollHandle::new();
         let doc_text_state = cx.new(|cx| TextViewState::markdown("", cx));
@@ -450,6 +472,8 @@ impl RepoticsApp {
         };
         let mut app = Self {
             startup,
+            focus_wake: focus_wake.clone(),
+            instance_lock: initial_lock,
             project_dir: None,
             workspace_files: Vec::new(),
             selected_workspace: None,
@@ -539,6 +563,19 @@ impl RepoticsApp {
             );
         }
         window.focus(&app.root_focus, cx);
+        cx.spawn(async move |_this, cx| {
+            loop {
+                focus_wake.waiter().await;
+                let focused = focus_handle.update(cx, |_view, window, app| {
+                    app.activate(true);
+                    window.activate_window();
+                });
+                if focused.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
         if let Some(project_dir) = options.project {
             app.open_project(
                 project_dir,
@@ -593,6 +630,45 @@ impl RepoticsApp {
             }
             return;
         };
+        let same_project = self.project_dir.as_deref() == Some(project_dir.as_path());
+        let new_lock = if same_project {
+            None
+        } else {
+            match self.acquire_project_instance(&project_dir, initial, cx) {
+                ProjectInstanceAccess::Granted(lock) => lock,
+                ProjectInstanceAccess::HandedOff => {
+                    if !initial {
+                        self.notify(
+                            format!(
+                                "{} is already open in another Repotics window; brought that window to the front.",
+                                project_dir.display()
+                            ),
+                            Severity::Warning,
+                            cx,
+                        );
+                    }
+                    return;
+                }
+                ProjectInstanceAccess::Refused => return,
+            }
+        };
+        if !initial && self.refuse_unsaved_edits(cx) {
+            return;
+        }
+        if !same_project {
+            match new_lock {
+                Some(lock) => self.instance_lock = Some(lock),
+                None => {
+                    if self
+                        .instance_lock
+                        .as_ref()
+                        .is_some_and(|held| held.root() != project_dir.as_path())
+                    {
+                        self.instance_lock = None;
+                    }
+                }
+            }
+        }
         self.startup_error = None;
         self.clear_workspace_state(cx);
         self.project_dir = Some(project_dir.clone());
@@ -670,6 +746,34 @@ impl RepoticsApp {
         }
         self.sync_menus(cx);
         cx.notify();
+    }
+
+    fn acquire_project_instance(
+        &mut self,
+        project_dir: &Path,
+        initial: bool,
+        cx: &mut Context<Self>,
+    ) -> ProjectInstanceAccess {
+        if self
+            .instance_lock
+            .as_ref()
+            .is_some_and(|lock| lock.root() == project_dir)
+        {
+            return ProjectInstanceAccess::Granted(None);
+        }
+        match crate::instance::acquire_project(project_dir, self.focus_wake.clone()) {
+            Ok(ProjectAccess::Acquired(lock)) => ProjectInstanceAccess::Granted(Some(lock)),
+            Ok(ProjectAccess::Unguarded) => ProjectInstanceAccess::Granted(None),
+            Ok(ProjectAccess::HandedOff) => ProjectInstanceAccess::HandedOff,
+            Err(message) => {
+                if initial {
+                    self.startup_error = Some(message);
+                } else {
+                    self.notify(message, Severity::Danger, cx);
+                }
+                ProjectInstanceAccess::Refused
+            }
+        }
     }
 
     fn apply_project_page_request(
@@ -1140,6 +1244,33 @@ impl RepoticsApp {
         }
     }
 
+    fn new_window_action(&mut self, _: &NewWindow, window: &mut Window, cx: &mut Context<Self>) {
+        self.invoke_menu_command(ApplicationCommand::NewWindow, window, cx);
+    }
+
+    fn open_new_window(&self, cx: &mut Context<Self>) {
+        use std::process::{Command, Stdio};
+        let spawned = std::env::current_exe().and_then(|executable| {
+            Command::new(executable)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        });
+        match spawned {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+            }
+            Err(error) => self.notify(
+                format!("Could not open a new window: {error}"),
+                Severity::Danger,
+                cx,
+            ),
+        }
+    }
+
     fn open_directory_action(
         &mut self,
         _: &OpenDirectory,
@@ -1192,9 +1323,6 @@ impl RepoticsApp {
             return;
         }
         self.close_overlays(window, cx);
-        if self.refuse_unsaved_edits(cx) {
-            return;
-        }
         self.open_recent_project(path, window, cx);
     }
 
@@ -1209,9 +1337,6 @@ impl RepoticsApp {
             return;
         }
         self.close_overlays(window, cx);
-        if self.refuse_unsaved_edits(cx) {
-            return;
-        }
         self.open_recent_workspace(project, workspace, window, cx);
     }
 
@@ -1312,7 +1437,9 @@ impl RepoticsApp {
 
     fn is_application_command_available(&self, command: ApplicationCommand) -> bool {
         match command {
-            ApplicationCommand::OpenDirectory | ApplicationCommand::ToggleTheme => true,
+            ApplicationCommand::NewWindow
+            | ApplicationCommand::OpenDirectory
+            | ApplicationCommand::ToggleTheme => true,
             ApplicationCommand::OpenWithEditor => self.current_document_file().is_some(),
             ApplicationCommand::OpenWorkspaceFileWithEditor => self.workspace.is_some(),
             ApplicationCommand::Dashboard => {
@@ -1396,6 +1523,7 @@ impl RepoticsApp {
                 self.toggle_edit_mode(window, cx)
             }
             ApplicationCommand::Linear => self.select_page(AppPage::Linear, window, cx),
+            ApplicationCommand::NewWindow => self.open_new_window(cx),
             ApplicationCommand::OpenDirectory => self.choose_project_directory(window, cx),
             ApplicationCommand::OpenWithEditor => self.open_current_document_with_editor(cx),
             ApplicationCommand::OpenWorkspaceFileWithEditor => {
@@ -2621,9 +2749,6 @@ impl RepoticsApp {
     }
 
     fn choose_project_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.refuse_unsaved_edits(cx) {
-            return;
-        }
         let options = PathPromptOptions {
             files: false,
             directories: true,
@@ -7500,6 +7625,7 @@ impl RepoticsApp {
             .capture_key_down(cx.listener(Self::track_space_pan_key_down))
             .capture_key_up(cx.listener(Self::track_space_pan_key_up))
             .on_action(cx.listener(Self::run_application_command_action))
+            .on_action(cx.listener(Self::new_window_action))
             .on_action(cx.listener(Self::open_directory_action))
             .on_action(cx.listener(Self::open_with_editor_action))
             .on_action(cx.listener(Self::open_recent_project_action))

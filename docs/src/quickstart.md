@@ -30,6 +30,7 @@ From there, the workbench surfaces its own navigation and commands:
 
 - **Quick open** (`Ctrl+P` on Linux, `Cmd+P` on macOS): jump to project files, **View**s, documentation sections and ADRs; workspace ADRs open in Documentation at the workspace entry's *ADRs* child and Project ADRs at their project directory location.
 - **Command palette** (`Ctrl+Shift+P` on Linux, `Cmd+Shift+P` on macOS): search and run any available **Application command**.
+- **New window** (`Ctrl+N` on Linux, `Cmd+N` on macOS): start a new Repotics instance at the startup wizard; opening a project already shown in another instance brings that window to the front instead.
 - **Header tabs** (`Ctrl+Tab` / `Ctrl+Shift+Tab` on Linux, `Cmd+Option+Right` / `Cmd+Option+Left` on macOS): cycle through Dashboard, C4, Documentation, Linear when configured, and the open document tabs, wrapping at either end.
 - **Close tab** (`Ctrl+W` on Linux, `Cmd+W` on macOS): close the active document tab.
 - **Open with editor** (`Ctrl+E` on Linux, `Cmd+E` on macOS): the *Open with editor* icon button in the **Document header**, *Open with editor* in the **Edit menu** or the **Command palette** opens the displayed document's source file; *Open workspace file with editor* in the **File menu** opens the loaded **Workspace file** from any page. Repotics launches the configured editor and does not reload the file, so select the workspace file or reopen the project to see external changes.

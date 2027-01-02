@@ -13,6 +13,7 @@ use gpui_platform::application;
 use repotics::{
     app::{RepoticsApp, StartupOptions, StartupPage, bind_keys, window_options},
     config::{self, ThemeMode, UserSettings},
+    instance,
 };
 
 const USAGE: &str = "\
@@ -45,6 +46,13 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let startup_instance = match instance::prepare_startup(parsed.project.as_deref()) {
+        Ok(instance::StartupOutcome::Open(instance)) => instance,
+        Ok(instance::StartupOutcome::HandedOff) => return Ok(()),
+        Err(message) => bail!("{message}"),
+    };
+    let mut startup_instance = Some(startup_instance);
+
     let settings = match config::load() {
         Ok(settings) => settings,
         Err(error) => {
@@ -76,7 +84,8 @@ fn main() -> Result<()> {
         Theme::set_mode_now(if dark { Mode::Dark } else { Mode::Light }, cx);
         let options = window_options(cx);
         let opened = cx.open_window(options, |window, cx| {
-            cx.new(|cx| RepoticsApp::new(startup.clone(), window, cx))
+            let instance = startup_instance.take().expect("startup instance");
+            cx.new(|cx| RepoticsApp::new(startup.clone(), instance, window, cx))
         });
         if let Err(error) = opened {
             log::error!("repotics: could not open window: {error:#}");

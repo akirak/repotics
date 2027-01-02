@@ -13,6 +13,8 @@ Amended by [49. Browse workspace and Project ADRs inside Documentation](0049-bro
 
 Amended by [53. Open files with an external editor](0053-open-files-with-an-external-editor.md): the Edit menu adds *Open with editor* first and binds it to `ctrl-e` on Linux and `cmd-e` on macOS; the File menu adds *Open workspace file with editor* after *Quick open* and before *Recent*.
 
+Amended by [59. Open a new window as a new application instance](0059-open-a-new-window-as-a-new-application-instance.md): the File menu adds *New window* first, and the application is no longer single-window.
+
 Amends [36. Open a project before a workspace](0036-open-a-project-before-a-workspace.md): Quit and the window close button refuse while edit mode has unsaved layout changes.
 
 Amends [38. Use a menu bar with a File menu](0038-use-a-menu-bar-with-a-file-menu.md): the Menu bar holds more menus, with platform-specific definitions, and Quit and About are menu-only operations.

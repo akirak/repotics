@@ -3,6 +3,11 @@
 use ely_gpui_component::navigation::fuzzy;
 
 #[cfg(target_os = "macos")]
+pub(crate) const NEW_WINDOW_SHORTCUT: &str = "cmd-n";
+#[cfg(not(target_os = "macos"))]
+pub(crate) const NEW_WINDOW_SHORTCUT: &str = "ctrl-n";
+
+#[cfg(target_os = "macos")]
 pub(crate) const OPEN_DIRECTORY_SHORTCUT: &str = "cmd-o";
 #[cfg(not(target_os = "macos"))]
 pub(crate) const OPEN_DIRECTORY_SHORTCUT: &str = "ctrl-o";
@@ -61,6 +66,7 @@ pub(crate) enum ApplicationCommand {
     DoneEditing,
     EditLayout,
     Linear,
+    NewWindow,
     OpenDirectory,
     OpenWithEditor,
     OpenWorkspaceFileWithEditor,
@@ -74,7 +80,7 @@ pub(crate) enum ApplicationCommand {
 
 impl ApplicationCommand {
     /// Every application command in title order.
-    pub(crate) const ALL: [Self; 25] = [
+    pub(crate) const ALL: [Self; 26] = [
         Self::AlignBottom,
         Self::AlignHorizontalCenters,
         Self::AlignLeft,
@@ -91,6 +97,7 @@ impl ApplicationCommand {
         Self::DoneEditing,
         Self::EditLayout,
         Self::Linear,
+        Self::NewWindow,
         Self::OpenDirectory,
         Self::OpenWithEditor,
         Self::OpenWorkspaceFileWithEditor,
@@ -120,6 +127,7 @@ impl ApplicationCommand {
             Self::DoneEditing => "Done editing",
             Self::EditLayout => "Edit layout",
             Self::Linear => "Linear",
+            Self::NewWindow => "New window",
             Self::OpenDirectory => "Open directory",
             Self::OpenWithEditor => "Open with editor",
             Self::OpenWorkspaceFileWithEditor => "Open workspace file with editor",
@@ -134,6 +142,7 @@ impl ApplicationCommand {
 
     pub(crate) fn shortcut(self) -> Option<&'static str> {
         match self {
+            Self::NewWindow => Some(NEW_WINDOW_SHORTCUT),
             Self::OpenDirectory => Some(OPEN_DIRECTORY_SHORTCUT),
             Self::OpenWithEditor => Some(OPEN_WITH_EDITOR_SHORTCUT),
             Self::QuickOpen => Some(QUICK_OPEN_SHORTCUT),
@@ -321,6 +330,7 @@ mod tests {
         assert_eq!(
             with_shortcuts,
             vec![
+                ApplicationCommand::NewWindow,
                 ApplicationCommand::OpenDirectory,
                 ApplicationCommand::OpenWithEditor,
                 ApplicationCommand::QuickOpen

@@ -71,6 +71,8 @@ pub(crate) fn menus(platform: MenuPlatform) -> Vec<AppMenu> {
     }
 
     let mut file_items = vec![
+        MenuEntry::Command(ApplicationCommand::NewWindow),
+        MenuEntry::Separator,
         MenuEntry::Command(ApplicationCommand::OpenDirectory),
         MenuEntry::Command(ApplicationCommand::QuickOpen),
         MenuEntry::Command(ApplicationCommand::OpenWorkspaceFileWithEditor),
