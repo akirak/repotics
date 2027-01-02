@@ -9,6 +9,7 @@ use std::{
 };
 
 use ely_gpui_component::{
+    buttons::CopyButton,
     documents::{Diagram, Latex, MathError, markdown_tree, mdast, outline},
     forms::{Kind, Syntax as LanguageSyntax, syntax_fenced},
     theme::{ActiveTheme, Radius, Syntax as PaletteSyntax, TextSize, Theme as ElyTheme},
@@ -71,7 +72,8 @@ pub fn text_view_style(theme: &ElyTheme) -> gpui_kit::base::TextViewStyle {
     let code_block = StyleRefinement::default()
         .rounded(theme.radius(Radius::Md))
         .font_family(theme.mono_family.clone())
-        .text_size(theme.text_size(TextSize::Sm));
+        .text_size(theme.text_size(TextSize::Sm))
+        .pt(px(40.0));
     let table = StyleRefinement::default()
         .rounded(theme.radius(Radius::Md))
         .bg(colors.bg);
@@ -294,6 +296,28 @@ pub fn reveal_in_scroll(handle: &ScrollHandle, line: Bounds<Pixels>) {
     let max = handle.max_offset();
     offset.y = offset.y.clamp(-max.y, px(0.0));
     handle.set_offset(point(offset.x, offset.y));
+}
+
+/// Top-right action row for a rendered code block: its language and copy button.
+pub fn code_block_actions(
+    code_block: &CodeBlock,
+    _window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let mut row = div().flex().items_center().gap_2();
+    if let Some(language) = code_block.lang().filter(|language| !language.is_empty()) {
+        row = row.child(
+            div()
+                .font_family(theme.font_family.clone())
+                .text_size(theme.text_size(TextSize::Xs))
+                .line_height(px(16.0))
+                .text_color(theme.colors.fg_muted)
+                .child(language),
+        );
+    }
+    row.child(CopyButton::new("copy", code_block.code()))
+        .into_any_element()
 }
 
 /// Highlighter for fenced code blocks using the current Ely syntax palette.

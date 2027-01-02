@@ -5912,6 +5912,7 @@ impl RepoticsApp {
             .scrollable(false)
             .markdown_extensions(self.doc_markdown_extensions.clone())
             .shared_code_block_highlighter(self.doc_code_highlighter.clone())
+            .code_block_actions(document_view::code_block_actions)
             .image_source(move |uri| document_view::image_source(uri, &image_base))
             .on_link_click(move |url, _event, window, cx| {
                 let source = source_for_link.clone();
